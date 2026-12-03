@@ -17,7 +17,7 @@
   ],
   // Where reports are kept. Paste your database's ID here (Cloudflare setup guide, step 3).
   "d1_databases": [
-    { "binding": "DB", "database_name": "campuspilot-reports", "database_id": "PASTE-YOUR-DATABASE-ID-HERE" }
+    { "binding": "DB", "database_name": "campuspilot-reports", "database_id": "a84f9d0f-604d-48ac-9ea0-ea757ab3a2eb" }
   ],
   // Summarizes and groups each report with a small AI model on Cloudflare (Workers AI; free daily allowance).
   // Remove these two lines to turn it off: reports still arrive, just without summaries.
