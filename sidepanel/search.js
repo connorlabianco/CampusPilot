@@ -57,7 +57,7 @@ export function openSearch(initial = "") {
       st ? h("small", { class: "hint" }, `Looked inside ${plural(st.docs, "lecture")}${st.syllabi ? `, ${plural(st.syllabi, "syllabus", "syllabi")}` : ""}, plus assignments, announcements and your questions.`) : null,
       st?.unread ? h("button", { class: "btn small soft block", onclick: readAll },
         icon("download", 14), ` Read the other ${plural(st.unread, "module item")} so search can look inside them`) : null,
-      S.results.some((r) => r.kind !== "Module") ? h("button", { class: "btn small block", onclick: ask }, icon("spark", 14), " Ask my AI using these results") : null].filter(Boolean));
+      S.results.some((r) => r.kind !== "Module") ? h("button", { class: "btn small block", onclick: ask }, icon("spark", 14), " Ask about these results") : null].filter(Boolean));
   };
   const readAll = async (e) => {
     e.currentTarget.disabled = true;

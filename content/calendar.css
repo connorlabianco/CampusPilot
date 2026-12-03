@@ -44,15 +44,37 @@
 .sp-cal-foot { display: flex; gap: 14px; margin-top: 6px; padding-top: 8px; border-top: 1px solid rgba(0,0,0,.1); }
 .sp-cal-link { border: 0; background: none; padding: 0; color: #1f7a4a; font: 700 12.5px system-ui, sans-serif; cursor: pointer; text-decoration: underline; }
 
-/* dark Canvas themes */
-:root[data-sp-theme="dark"] .sp-cal-panel, :root[data-sp-theme="dim"] .sp-cal-panel, :root[data-sp-theme="midnight"] .sp-cal-panel, :root[data-sp-theme="liquid-dark"] .sp-cal-panel,
-:root[data-sp-theme="dark"] .sp-cal-pop, :root[data-sp-theme="dim"] .sp-cal-pop, :root[data-sp-theme="midnight"] .sp-cal-pop, :root[data-sp-theme="liquid-dark"] .sp-cal-pop,
-:root[data-sp-theme="dark"] .sp-cal-chip:not(.sp-free), :root[data-sp-theme="dim"] .sp-cal-chip:not(.sp-free), :root[data-sp-theme="midnight"] .sp-cal-chip:not(.sp-free), :root[data-sp-theme="liquid-dark"] .sp-cal-chip:not(.sp-free),
-:root[data-sp-theme="dark"] .sp-cal-ev.sp-plan, :root[data-sp-theme="dim"] .sp-cal-ev.sp-plan, :root[data-sp-theme="midnight"] .sp-cal-ev.sp-plan, :root[data-sp-theme="liquid-dark"] .sp-cal-ev.sp-plan { background: #23262b; color: #ecebe8; border-color: #3fae75; }
-:root[data-sp-theme="dark"] .sp-cal-ev.sp-class, :root[data-sp-theme="dim"] .sp-cal-ev.sp-class, :root[data-sp-theme="midnight"] .sp-cal-ev.sp-class, :root[data-sp-theme="liquid-dark"] .sp-cal-ev.sp-class { background: color-mix(in srgb, var(--sp-c, #888) 30%, #1c1e22); color: #ecebe8; }
-:root:is([data-sp-theme="dark"], [data-sp-theme="dim"], [data-sp-theme="midnight"], [data-sp-theme="liquid-dark"]) :is(.sp-cal-time, .sp-cal-row small, .sp-cal-empty, .sp-cal-panel h4, .sp-cal-pop h4) { color: #a9a59d; }
-:root:is([data-sp-theme="dark"], [data-sp-theme="dim"], [data-sp-theme="midnight"], [data-sp-theme="liquid-dark"]) :is(.sp-cal-chip span, .sp-cal-link, .sp-cal-ev.sp-study, .sp-cal-chip.sp-free) { color: #5fd197; }
-:root:is([data-sp-theme="dark"], [data-sp-theme="dim"], [data-sp-theme="midnight"], [data-sp-theme="liquid-dark"]) .sp-cal-toggle[aria-expanded="true"] { background: #23262b; color: #5fd197; }
+/* Dark pages: CampusPilot's dark themes, or another extension's dark mode (content/probe.js sets data-sp-scheme) */
+:root[data-sp-scheme="dark"] :is(.sp-cal-panel, .sp-cal-pop, .sp-cal-chip:not(.sp-free):not(.sp-more), .sp-cal-ev.sp-plan) { background: #23262b; color: #ecebe8; border-color: #3fae75; }
+:root[data-sp-scheme="dark"] .sp-cal-ev.sp-class { background: color-mix(in srgb, var(--sp-c, #888) 30%, #1c1e22); color: #ecebe8; }
+:root[data-sp-scheme="dark"] .sp-cal-ev.sp-office { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--sp-c, #888) 22%, #1c1e22) 0 6px, #1c1e22 6px 12px); color: #ecebe8; }
+:root[data-sp-scheme="dark"] :is(.sp-cal-time, .sp-cal-row small, .sp-cal-empty, .sp-cal-panel h4, .sp-cal-pop h4) { color: #a9a59d; }
+:root[data-sp-scheme="dark"] :is(.sp-cal-chip span, .sp-cal-link, .sp-cal-ev.sp-study, .sp-cal-chip.sp-free, .sp-cal-chip.sp-more) { color: #5fd197; }
+:root[data-sp-scheme="dark"] .sp-cal-toggle[aria-expanded="true"] { background: #23262b; color: #5fd197; }
+:root[data-sp-scheme="dark"] .sp-cal-foot { border-top-color: rgba(255,255,255,.12); }
+
+/* BetterCanvas's dark mode: use its own colors, so CampusPilot's plan looks like part of the same theme */
+:root[data-sp-bc]:not([data-sp-theme]) :is(.sp-cal-panel, .sp-cal-pop, .sp-cal-chip:not(.sp-free):not(.sp-more), .sp-cal-ev.sp-plan) {
+  background: var(--bcbackground-1, #1e1e1e); color: var(--bctext-0, #f5f5f5); border-color: var(--bcborders, #3c3c3c); }
+:root[data-sp-bc]:not([data-sp-theme]) .sp-cal-ev.sp-plan, :root[data-sp-bc]:not([data-sp-theme]) .sp-cal-chip:not(.sp-free):not(.sp-more) { border-left-color: var(--sp-c, #3fae75); }
+:root[data-sp-bc]:not([data-sp-theme]) .sp-cal-ev.sp-class { background: color-mix(in srgb, var(--sp-c, #888) 30%, var(--bcbackground-1, #1e1e1e)); color: var(--bctext-0, #f5f5f5); }
+:root[data-sp-bc]:not([data-sp-theme]) :is(.sp-cal-time, .sp-cal-row small, .sp-cal-empty, .sp-cal-panel h4, .sp-cal-pop h4) { color: var(--bctext-2, #ababab); }
+
+/* Other extensions' page-wide rules (BetterCanvas recolors every button, link and heading with !important):
+   CampusPilot's own calendar parts keep their colors. */
+:root[data-sp-bc] .sp-cal-chip { color: #1d1b18 !important; }
+:root[data-sp-bc] .sp-cal-chip :is(b, span) { color: inherit !important; }
+:root[data-sp-bc] .sp-cal-chip span { color: #1f7a4a !important; }
+:root[data-sp-bc] :is(.sp-cal-chip.sp-free, .sp-cal-chip.sp-more, .sp-cal-link) { color: #1f7a4a !important; }
+:root[data-sp-bc] .sp-cal-toggle { color: #fff !important; background: #1f7a4a !important; }
+:root[data-sp-bc] .sp-cal-toggle[aria-expanded="true"] { color: #1f7a4a !important; background: #fff !important; }
+:root[data-sp-bc] .sp-cal-panel h3 { color: inherit !important; }
+:root[data-sp-bc] :is(.sp-cal-panel h4, .sp-cal-pop h4) { color: #6b665e !important; }
+:root[data-sp-bc][data-sp-scheme="dark"] .sp-cal-chip:not(.sp-free):not(.sp-more) { color: var(--bctext-0, #ecebe8) !important; }
+:root[data-sp-bc][data-sp-scheme="dark"] :is(.sp-cal-chip span, .sp-cal-chip.sp-free, .sp-cal-chip.sp-more, .sp-cal-link) { color: #5fd197 !important; }
+:root[data-sp-bc][data-sp-scheme="dark"] .sp-cal-toggle[aria-expanded="true"] { color: #5fd197 !important; background: var(--bcbackground-1, #23262b) !important; }
+:root[data-sp-bc][data-sp-scheme="dark"] :is(.sp-cal-panel h4, .sp-cal-pop h4) { color: var(--bctext-2, #a9a59d) !important; }
+:root[data-sp-bc][data-sp-theme][data-sp-scheme="dark"] .sp-cal-chip:not(.sp-free):not(.sp-more) { color: #ecebe8 !important; }
 
 /* Cleaner calendar look (a switch in "Your plan"): only spacing, type and tints; nothing is moved or hidden */
 .sp-cal-clean .fc-event { border-radius: 6px; font-size: 12px; line-height: 1.3; padding: 2px 5px; border-width: 0 0 0 3px; }

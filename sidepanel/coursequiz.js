@@ -9,11 +9,9 @@ import { startSession } from "./runner.js";
 const PRIOS = [["0", "Skip"], ["1", "Low"], ["2", "Normal"], ["3", "High"]];
 
 /** Opens the Practice tab on this course's quiz, with these lectures picked (e.g. what an exam covers). */
-export function openCourseQuiz(courseId, { preselect = null } = {}) {
-  state.cq = { courseId, pre: preselect ? new Set(preselect) : null, prio: {}, count: 20, exam: true, timed: false };
-  state.cqOpen = true;
-  go("practice");
-  setTimeout(() => $(".card.course-quiz")?.scrollIntoView({ behavior: "smooth", block: "start" }), 300);
+export async function openCourseQuiz(courseId, { preselect = null } = {}) {
+  // The practice exam sheet took this card's place: the same lectures, ticked there.
+  return (await import("./practiceexam.js")).openPracticeExam(courseId, { preselect });
 }
 
 /**
@@ -67,7 +65,7 @@ export async function courseQuizCard(all, snap) {
   const chosen = groups.filter((g) => g.prio > 0);
   const n = chosen.reduce((a, g) => a + g.questions.length, 0);
   const row = (g) => h("div", { class: "cq-row" },
-    h("span", { class: "grow" }, h("b", {}, g.title), h("small", {}, `${plural(g.questions.length, "question")}${g.mastered ? ` · ${g.mastered.mastered}/${g.mastered.total} mastered` : ""}`)),
+    h("span", { class: "grow" }, h("b", {}, g.title), h("small", {}, `${plural(g.questions.length, "question")}${g.mastered ? ` · ${g.mastered.mastered}/${g.mastered.total} locked in` : ""}`)),
     h("select", { "aria-label": `How much ${g.title} counts`, onchange: (e) => { Q.prio[g.key] = Number(e.target.value); rerender(); } },
       PRIOS.map(([v, l]) => h("option", { value: v, selected: String(g.prio) === v }, l))));
   const start = async () => {
@@ -76,7 +74,7 @@ export async function courseQuizCard(all, snap) {
     await startSession(list, { mode: Q.exam ? "assessment" : "practice", title: `${courseName(Q.courseId)}: mixed test`, timed: Q.timed });
   };
   return h("div", { class: "card course-quiz" }, h("h3", {}, "Mixed test"),
-    h("p", { class: "muted desc", style: "margin-top:0" }, "Pick the lectures and how much each counts. Questions come from your lecture mastery, missed ones first. No AI needed."),
+    h("p", { class: "muted desc", style: "margin-top:0" }, "Pick the lectures and how much each counts. Questions come from your curated practice, missed ones first."),
     courses.length > 1 ? h("div", { class: "seg wrap", role: "group", "aria-label": "Course" }, courses.map((id) =>
       h("button", { class: id === Q.courseId ? "on" : "", "aria-pressed": String(id === Q.courseId), style: `--c:${courseColor(id)}`, onclick: () => { Q.courseId = id; Q.prio = {}; Q.pre = null; rerender(); } }, courseName(id)))) : null,
     h("div", { class: "cq-list" }, groups.map(row)),

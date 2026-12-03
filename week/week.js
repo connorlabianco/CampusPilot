@@ -1,11 +1,15 @@
-// My week: class times, the student's own sections, study blocks they paint, deadlines and exams.
+// Study schedule: class times, the student's own sections, study blocks they paint, deadlines and exams.
 // Everything stays in this browser (and the student's own sync). Nothing is written to Canvas.
+import { logError } from "../lib/errlog.js";
+window.addEventListener("error", (e) => logError("week", e.error || e.message));
+window.addEventListener("unhandledrejection", (e) => logError("week", e.reason));
 import {
   DAYS, KINDS, KIND_LABEL, CHOOSABLE, emptyWeek, toMin, hhmm, niceTime, ymd, dayIndex, mondayOf, addDays,
   weekEvents, paintWeekly, paintOnce, sectionGroups, groupKey, normalizeMeeting, buildIcs, timeChangeNotices, suggestPicks, sectionSteps, isMine, applyCanvasGroups, meetingsFromCalendar, parseScheduleIcs, addOwnMeetings,
 } from "../lib/schedule.js";
 import { ZipWriter } from "../lib/zipwrite.js";
 import { planDays, planInfo } from "../lib/planner.js";
+import { freeStudy } from "../lib/schedule.js";
 import { enableCollapse } from "../lib/collapse.js";
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -34,7 +38,7 @@ async function load() {
   S.week = { ...emptyWeek(), ...(got.week || {}) };
   S.snapshot = got.snapshot || null;
   S.settings = got.settings || {};
-  const theme = S.settings.look?.theme || (S.settings.darkMode ? "dark" : "default");
+  const theme = ({ dim: "dark", paper: "default" })[S.settings.look?.theme] || S.settings.look?.theme || (S.settings.darkMode ? "dark" : "default");
   document.documentElement.dataset.look = theme;
   if (S.settings.look?.accent) document.documentElement.style.setProperty("--accent", S.settings.look.accent);
   S.exams = await send("ALL_EXAMS").catch(() => []);
@@ -131,7 +135,12 @@ function drawGrid() {
     // side by side when two classes overlap
     const cls = mine.filter((e) => e.type !== "study").sort((a, b) => toMin(a.start) - toMin(b.start));
     cls.forEach((e, i) => { const prev = cls[i - 1]; if (prev && toMin(prev.end) > toMin(e.start)) { prev._split = "narrow2"; e._split = "narrow"; } });
-    for (const e of mine) col.append(eventEl(e, from));
+    // a planned sitting replaces the study time it uses; what's left is free study time
+    const cuts = planned[key] || [];
+    for (const e of mine) {
+      if (e.type !== "study" || !cuts.length) { col.append(eventEl(e, from)); continue; }
+      for (const piece of freeStudy([e], cuts)) col.append(eventEl({ ...piece, free: true }, from));
+    }
     for (const c of planned[key] || []) {
       const top = ((toMin(c.start) - from) / 30) * ROW, hgt = Math.max(ROW - 4, ((toMin(c.end) - toMin(c.start)) / 30) * ROW - 4);
       col.append(h("div", { class: `ev planned${c.done ? " done" : ""}`, style: { top: `${top + 1}px`, height: `${hgt}px`, "--c": color(c.ref.split(":")[1]) }, title: `${c.title} · ${niceTime(c.start)}–${niceTime(c.end)}` },
@@ -151,7 +160,7 @@ function eventEl(e, from) {
   const top = ((toMin(e.start) - from) / 30) * ROW, height = Math.max(ROW - 2, ((toMin(e.end) - toMin(e.start)) / 30) * ROW - 2);
   const pos = { top: `${top}px`, height: `${height}px` };
   const when = `${niceTime(e.start)}–${niceTime(e.end)}`;
-  if (e.type === "study") return h("div", { class: `ev study${e.repeat ? "" : " once"}`, style: pos, title: `Study time ${when}${e.repeat ? " (every week)" : " (this week only)"}` }, h("b", {}, "Study"), h("span", {}, when));
+  if (e.type === "study") return h("div", { class: `ev study${e.repeat ? "" : " once"}${e.free ? " free" : ""}`, style: pos, title: `${e.free ? "Free study time" : "Study time"} ${when}${e.repeat ? " (every week)" : " (this week only)"}` }, h("b", {}, e.free ? "Free study time" : "Study"), h("span", {}, when));
   const m = e.meeting;
   const cls = e.type === "choose" ? "choose" : m.kind === "office" ? "class office" : "class";
   const label = `${nameOf(e.courseId)} ${m.label}`;
@@ -213,7 +222,7 @@ function openPop(anchor, e) {
     h("div", {}, `${m.date ? new Date(`${m.date}T12:00:00`).toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" }) : m.days.map((d) => DAYS[d]).join(", ")} · ${niceTime(m.start)}–${niceTime(m.end)}`),
     m.location ? h("div", { class: "muted" }, m.location) : null,
     m.who ? h("div", { class: "muted" }, m.who) : null,
-    h("div", { class: "hint", style: { marginTop: "6px" } }, m.source === "manual" ? "Added by you." : "Found in your syllabus or course pages by your AI. Check it against Canvas if anything looks off.")];
+    h("div", { class: "hint", style: { marginTop: "6px" } }, m.source === "manual" ? "Added by you." : "Found in your syllabus or course pages. Check it against Canvas if anything looks off.")];
   const acts = h("div", { class: "acts" });
   if (e.type === "choose") {
     acts.append(h("button", { class: "btn primary small", onclick: () => pickSection(cid, groupKey(m), m.section || m.label) }, `This is my ${KIND_LABEL[m.kind].toLowerCase()}`));
@@ -262,9 +271,9 @@ function drawSide() {
     h("h2", {}, "Class times"),
     h("p", { class: "hint", style: { margin: "0 0 8px" } }, any
       ? "Found in your syllabi and course pages. Pick your own section where a course has several, and add anything that's missing."
-      : "Your AI can read your syllabi and course pages and find your lectures, sections, labs and office hours (one request for all your courses). You can also add them yourself."),
+      : "CampusPilot reads each course's syllabus and finds your lectures, sections, labs and office hours. You can also add them yourself."),
     h("div", { class: "acts" },
-      h("button", { class: `btn ${any ? "soft" : "primary"}`, onclick: () => findWithAI() }, any ? "Find class times again" : "Find class times with my AI"),
+      h("button", { class: `btn ${any ? "soft" : "primary"}`, onclick: (e) => findWithAI(null, e.currentTarget) }, any ? "Find class times again" : "Find my class times"),
       h("button", { class: "btn soft", title: "A calendar file (.ics) of your class schedule, from your school's registration site", onclick: importIcs }, "Import class schedule")),
     h("p", { class: "hint", style: { margin: "8px 0 0" } }, "Import class schedule: many registration sites let you download your schedule as a calendar file (.ics). It adds every lecture, section and lab at once."));
   const list = h("div", { class: "card" }, h("h2", {}, "Your courses"),
@@ -274,9 +283,8 @@ function drawSide() {
   if (missing.length) find.append(h("div", { class: "note warn", style: { marginTop: "8px" } },
     h("b", {}, `No times yet for ${missing.map((m) => nameOf(m.id)).join(", ")}. `),
     missing.some((m) => m.noText) ? `CampusPilot found nothing about meeting times in ${missing.filter((m) => m.noText).map((m) => nameOf(m.id)).join(", ")}'s syllabus or pages. ` : "",
-    missing.some((m) => m.skipped && !m.noText) ? "Your AI's reply left some out. " : "",
-    "Ask again for just these, or add the times yourself below. ",
-    h("button", { class: "linkish", onclick: () => findWithAI(missing.map((m) => m.id)) }, "Ask again for these")));
+    "Try again for just these, or add the times yourself below. ",
+    h("button", { class: "linkish", onclick: (e) => findWithAI(missing.map((m) => m.id), e.currentTarget) }, "Try again for these")));
   side.replaceChildren(...[sectionWizard(), suggestCard(), find, studyCard(), list].filter(Boolean));
 }
 
@@ -428,10 +436,18 @@ function addForm(c) {
   return f;
 }
 
-// Opens the CampusPilot panel and asks it to send the request to the student's AI (the panel does the hand-off).
-function findWithAI(ids = null) {
-  chrome.runtime.sendMessage({ type: "OPEN_PANEL", payload: { action: "classTimes", courseIds: Array.isArray(ids) ? ids : courses().map((c) => c.id) } });
-  toast("CampusPilot is gathering your syllabi for your AI. Watch the CampusPilot panel; class times appear here when your AI answers.", 9000);
+// Reads each course's syllabus in the background (one course at a time, several at once); the times appear here.
+async function findWithAI(ids = null, btn = null) {
+  const { settings: st = {} } = await chrome.storage.local.get("settings");
+  if (st.aiProvider !== "gemini-key") { toast("Turn on practice in CampusPilot first (it takes 20 seconds). Then CampusPilot can read your syllabi.", 9000); return; }
+  if (btn) { btn.disabled = true; btn.dataset.label = btn.textContent; btn.textContent = "Finding your class times…"; }
+  try {
+    const r = await chrome.runtime.sendMessage({ type: "CLASS_TIMES_FIND", payload: { courseIds: Array.isArray(ids) ? ids : courses().map((c) => c.id) } });
+    if (!r?.ok) throw new Error(r?.error || "That didn't work.");
+    const d = r.data;
+    toast(`Class times added for ${d.got} course${d.got === 1 ? "" : "s"}.${d.missing.length ? ` None found for ${d.missing.join(", ")}.` : ""}${d.steps ? " Pick your section below." : ""}`, 9000);
+  } catch (e) { toast(e.message, 8000); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = btn.dataset.label; } }
 }
 
 // ---------- calendar file ----------

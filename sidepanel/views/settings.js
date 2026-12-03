@@ -1,17 +1,15 @@
 import { matchPlaces } from "../places.js";
 import { icon } from "../../lib/icons.js";
-// Settings, grouped: Your AI · Appearance · Canvas pages · Study & quizzes · Connections · Courses · Data & privacy.
-import { h, $, state, views, send, toast, act, ai, plural, visibleSnapshot, courseName, saveSettings, sync, toggle, seg, currentLook, rerender, revealSoon, relDue,
-  shortDate, fmtBytes, downloadText, today, tz, askFileHostAccess, copyText, DAY, speedControl } from "../core.js";
-import { handToAI } from "../aiflow.js";
+// Settings, grouped: Account (sync and the free AI, one sign-in) · Appearance · Connections · Advanced, then Help.
+import { h, state, views, send, toast, act, plural, visibleSnapshot, courseName, saveSettings, sync, toggle, seg, currentLook, rerender, revealSoon,
+  fmtBytes, downloadText, today, askFileHostAccess } from "../core.js";
 import { connOn, connPick, connFoundFor } from "../../lib/conn.js";
-import { PROVIDERS } from "../../lib/ai.js";
 import { DEFAULT_LOOK, SWATCHES, THEMES, FONTS, isDarkTheme } from "../../lib/look.js";
-import { openWork, exportPack, exportIsEmpty, PROJECT_INSTRUCTIONS } from "../../lib/packs.js";
 import { deadlinesIcs } from "../../lib/ics.js";
 import { knownHubs } from "../../lib/jupyter.js";
 import { allQuestions, exportBank, importBank, putQuestions, clearPractice, allQuizzes, importQuizzes, putQuizzes } from "../../lib/quiz.js";
-import { canFill, requestFillPermission, hasFillPermission } from "../../lib/autofill.js";
+import { getKey, clearKey } from "../../lib/gemini.js";
+import { consoleUrl } from "../../lib/gkey.js";
 
 function group(id, title, sub, ...kids) {
   const open = state.settingsOpen === id;
@@ -81,85 +79,68 @@ views.settings = async (root) => {
   root.append(h("div", { class: "set-search" }, icon("search", 16), findBox), found);
   setTimeout(() => { if (!root.isConnected) return; showFound(root, found); if (state.settingsJump) { const j = state.settingsJump; state.settingsJump = null; const hits = findSettings(root, j), hit = hits.find((x) => x.rank === 1) || hits[0]; if (hit) jumpTo(hit); } }, 350);
 
-  // ---- Account & sync ----
-  if (state.sync?.ready !== false) root.append(syncGroup()); // hidden in copies without Google sign-in set up
-
-  // ---- Your AI ----
-  const p = ai();
-  const gem = h("div", {});
-  import("../aisetup.js").then((m) => m.geminiSettings()).then((el) => gem.replaceChildren(el)).catch(() => {});
-  const direct = p.id === "gemini-key";
-  root.append(group("ai", "Your AI", p.unpicked ? "Not picked yet" : direct ? "Gemini, inside CampusPilot" : p.id === "none" ? "Copy only" : p.name,
-    gem,
-    direct ? toggle("Make study sets by themselves", "Gemini makes the study set for each core (Priority) lecture in the background, most urgent first, using only its careful models; when today's run out, the rest wait for tomorrow. Extra material is up to you.",
-      s.autoSets === true, async (v) => { await saveSettings({ autoSets: v }); if (v) (await import("../autosets.js")).queuePriority(); }) : null,
-    h("div", { class: "subhead" }, "Or use your own AI's website"),
-    h("p", { class: "muted desc", style: "margin-top:0" }, "CampusPilot opens your AI in a new tab with the request ready. You press Send; quizzes and plans come back here by themselves."),
-    h("div", { class: "ai-grid" }, Object.entries(PROVIDERS).filter(([id]) => id !== "gemini-key").map(([id, x]) =>
-      h("button", { class: "btn secondary" + (p.id === id ? " on" : ""), "aria-pressed": p.id === id, onclick: async () => {
-        const perm = state.settings.aiAutofill !== false && canFill(id) ? requestFillPermission(id) : null; // must start inside the click
-        await saveSettings({ aiProvider: id }); await perm; rerender();
-      } }, id === "other" ? "Other" : id === "none" ? "Just copy" : x.name))),
-    p.id === "other" ? h("div", {}, ...field("aiName", "Name"), ...field("aiUrl", "Address to open", "url", { placeholder: "https://…" })) : null,
-    canFill(p.id) ? fillToggle(p) : null,
-    direct ? null : toggle("Pick up replies automatically", "When you come back after copying a reply, CampusPilot reads it from the clipboard. Only while it's waiting for one.", s.aiClipboard !== false, (v) => saveSettings({ aiClipboard: v })),
-    h("div", { class: "row" },
-      h("div", { class: "grow" }, h("label", { class: "field", for: "set-qc" }, "Questions per request"),
-        h("select", { id: "set-qc", onchange: (e) => saveSettings({ quizCount: Number(e.target.value) }) }, [5, 10, 15, 20, 30].map((n) => h("option", { value: n, selected: (s.quizCount || 10) === n }, String(n))))),
-      h("div", { class: "grow" }, h("label", { class: "field", for: "set-qd" }, "Difficulty"),
-        h("select", { id: "set-qd", onchange: (e) => saveSettings({ quizDifficulty: e.target.value }) },
-          [["introductory", "Easier"], ["mixed", "Mixed"], ["exam-level", "Exam-level"]].map(([v, l]) => h("option", { value: v, selected: (s.quizDifficulty || "mixed") === v }, l))))),
-    h("p", { class: "hint" }, "For quizzes your AI writes outside lecture mastery (like practicing where you lost points). Lecture parts size themselves.")));
+  // ---- Account: sync and the free AI, one sign-in ----
+  root.append(await accountGroup());
+  // ---- Usage: how close today's curating is to Google's daily limit (one rough number) ----
+  const usage = await usageGroup();
+  if (usage) root.append(usage);
 
   // ---- Appearance ----
   root.append(group("look", "Appearance", "Theme, colors, text size",
-    lookCard(),
+    await lookCard(),
     h("div", { class: "subhead" }, "Text and accessibility"),
     h("div", { class: "field", style: "margin-top:0" }, "Text size"),
     seg([["normal", "Normal"], ["large", "Large"], ["xl", "Extra large"]], s.textSize || "normal", async (v) => { await saveSettings({ textSize: v }); rerender(); }, "Text size"),
     h("div", { style: "height:6px" }),
     sw("readableFont", "Easy-to-read font", "Atkinson Hyperlegible with extra spacing, helpful for dyslexia"),
     sw("highContrast", "High contrast", "Stronger colors and borders"),
-    sw("reduceMotion", "Reduce motion", "Turn off animations")));
+    sw("reduceMotion", "Reduce motion", "Turn off animations"),
+    toggle("Sounds", "A soft tick for a right answer and a chime when you finish a round. Never during your class times.", s.sounds !== false, (v) => saveSettings({ sounds: v }))));
 
   // ---- Connections ----
-  root.append(group("connections", "Connections", "Canvas, Gradescope, Jupyter notebooks, videos, Google Calendar",
+  root.append(group("connections", "Connections", "Canvas, Gradescope, Jupyter notebooks, lecture videos, Google Calendar",
     h("div", { class: "subhead" }, "Canvas"),
     ...field("canvasUrl", "Canvas address", "url", { placeholder: "https://yourschool.instructure.com" }),
     h("details", { class: "adv" }, h("summary", {}, "Advanced: access token"),
       h("p", { class: "hint" }, "Only needed if syncing fails while you're logged in. Canvas › Account › Settings › + New Access Token. Stored only in this browser. Never share it."),
       ...field("canvasToken", "Access token", "password")),
-    h("button", { class: "btn small soft block", style: "margin-top:8px", onclick: (e) => sync(e.currentTarget) }, "Sync now"),
-    h("p", { class: "hint" }, "Which courses show up: Courses › Edit."),
+    h("p", { class: "hint" }, "Which courses show up: Courses › Edit. To refresh, use Sync now under Account."),
     h("div", { class: "subhead" }, "Course tools"),
     h("p", { class: "hint", style: "margin-top:0" }, "CampusPilot looks at each course in Canvas and turns these on where the course uses them. Courses without them stay uncluttered. Change any course under Courses."),
     connRow("gradescope", "Gradescope", "Your submitted and graded work, and practice where you lost points", gradescopeSection),
     connRow("jupyter", "Jupyter notebooks", "Lecture notebooks from your course's JupyterHub to study, plus downloads", jupyterSection),
     videoSection(),
-    calendarSection()));
+    calendarSection(),
+    // outside tools your courses use that CampusPilot can't connect to yet: one tap tells the developer which
+    await (await import("../report.js")).toolsCard().catch(() => null)));
 
   // ---- Advanced: everything most students never need to touch ----
-  const { pasteCard } = await import("./practice.js");
-  root.append(group("advanced", "Advanced", "Canvas pages, alerts, your data, privacy",
+  root.append(group("advanced", "Advanced", "Canvas pages, alerts, your data, video speed, API key",
     h("div", { class: "subhead" }, "On Canvas pages"),
     sw("dashTodo", "Due-soon list on the dashboard", "What's due today and this week"),
     sw("replaceTodo", "Announcements instead of Canvas's To Do", "Recent announcements, unread first"),
     sw("replaceFeedback", "Recent grades instead of Recent Feedback", "New grades with scores; click to see your submission"),
     sw("hideDone", "Hide items I check off", "Only affects CampusPilot, not Canvas"),
     sw("lectureButtons", "Practice buttons on lectures", "On lecture pages, slides and each module"),
-    h("p", { class: "hint" }, "Grades and due counts on course cards are under Appearance › Course cards. Video speed is under Connections › Lecture videos."),
+    h("p", { class: "hint" }, "Grades and due counts on course cards are under Appearance."),
     h("div", { class: "subhead" }, "Alerts"),
     ...(await alertsSection()),
-    h("div", { class: "subhead" }, "Your study data"),
-    h("button", { class: "btn small soft block", title: "One file with your lectures, what you miss, your week and your plan, written for an AI to read", onclick: async (e) => {
-      const b = e.currentTarget; b.disabled = true;
-      try { const r = await (await import("../mydata.js")).downloadStudyData(); toast(`Saved ${r.name}. Attach it to a chat with your AI when you want help planning or reviewing.`, { ms: 8000 }); }
-      catch (err) { toast(err.message, { error: true }); } finally { b.disabled = false; }
-    } }, "Export my study data for an AI"),
-    pasteCard(visibleSnapshot()),
+    h("div", { class: "subhead" }, "Your data"),
     savedFilesRow(),
-    h("div", { class: "subhead" }, "Data & privacy"),
-    ...dataSection()));
+    ...dataSection(),
+    await keySection(),
+    h("div", { class: "subhead" }, "Video speed"),
+    toggle("Video speed control", "Speed up lecture videos you can't skip, up to 16x, on any site", state.settings.videoSpeedOn === true, async (on, e) => {
+      if (on && !(await chrome.permissions.request({ origins: ["https://*/*", "http://*/*"] }).catch(() => false))) { e.target.checked = false; toast("Chrome needs to let CampusPilot add the speed control on video sites.", { log: false }); return; }
+      await saveSettings({ videoSpeedOn: on });
+      toast(on ? "Video speed is on. Open any video: a small control appears in its corner (S slower, D faster, R reset)." : "Video speed is off.", { ms: on ? 7000 : 2500 });
+    }),
+    h("div", { class: "version-row", style: "justify-content:flex-start;padding:6px 0 0" }, h("button", { class: "linkish", onclick: async () => {
+      const { termsOfUse } = await import("../terms.js");
+      const dlg = document.querySelector("#sheet");
+      dlg.replaceChildren(h("div", { class: "sheet-in" }, termsOfUse({ onAccept: () => dlg.close(), onClose: () => dlg.close() })));
+      if (!dlg.open) dlg.showModal();
+    } }, "Terms of Use"))));
   // ---- Help & feedback (always visible, not folded) ----
   root.append(h("div", { class: "card help-card" }, h("div", { class: "row" },
     h("div", { class: "grow" }, h("b", {}, "Help & feedback"), h("div", { class: "meta desc" }, "Something not working, or an idea? It goes straight to CampusPilot's developer.")),
@@ -167,7 +148,9 @@ views.settings = async (root) => {
 
   // ---- Version and updates ----
   const upd = h("small", { class: "hint" });
-  root.append(h("div", { class: "version-row" }, h("button", { class: "linkish", onclick: () => import("../tour.js").then((m) => m.startTour()) }, "Show the tour")));
+  root.append(h("div", { class: "version-row" },
+    h("button", { class: "linkish", onclick: () => import("../features.js").then((m) => m.openFeatures()) }, "What CampusPilot does"),
+    h("button", { class: "linkish", onclick: () => import("../tour.js").then((m) => m.startTour()) }, "Show the tour")));
   root.append(h("div", { class: "version-row" }, h("span", {}, `CampusPilot ${chrome.runtime.getManifest().version} · `,
       h("a", { href: "https://campuspilot.clabianco.fyi/changelog.html", target: "_blank", rel: "noopener" }, "What's new")),
     h("button", { class: "linkish", onclick: async (e) => {
@@ -194,20 +177,6 @@ async function alertsSection() {
     h("p", { class: "hint" }, "The focus timer's chime and notification are in the timer itself."),
   ].filter(Boolean);
 }
-// Typing the request into the AI's chat box (needs permission for that one site).
-function fillToggle(p) {
-  const status = h("small", { class: "hint" });
-  const t = toggle("Fill it in for me", `Puts the request and any slides straight into ${p.name}'s chat box. You still check it and press Send.`, state.settings.aiAutofill !== false, async (v, e) => {
-    if (v) {
-      const ok = await requestFillPermission(p.id);
-      if (!ok) { e.target.checked = false; toast(`Without access to ${p.name}, CampusPilot will copy instead.`); return; }
-    }
-    await saveSettings({ aiAutofill: v }); rerender();
-  });
-  if (state.settings.aiAutofill !== false) hasFillPermission(p.id).then((ok) => { status.textContent = ok ? "" : `Turn this off and on again to allow access to ${p.name}.`; });
-  return h("div", {}, t, status);
-}
-
 // ---------- Optional connections: a tick to turn each on, then which courses ----------
 // One connection: the courses it's on for. CampusPilot ticks the courses where it found the connection; the student
 // can tick or untick any course, and that choice stays.
@@ -243,14 +212,14 @@ function calendarSection() {
   const oauthReady = !chrome.runtime.getManifest().oauth2?.client_id?.startsWith("YOUR_");
   return h("div", {},
     h("div", { class: "subhead" }, "Google Calendar"),
-    !oauthReady ? h("p", { class: "hint", style: "margin-top:0" }, "Not set up in this copy of CampusPilot. You don't need it: deadlines and My week can give you a calendar file for any app.")
+    !oauthReady ? h("p", { class: "hint", style: "margin-top:0" }, "Not set up in this copy of CampusPilot. You don't need it: deadlines and your Study schedule can give you a calendar file for any app.")
       : state.gcal.connected
         ? h("div", {}, h("div", { class: "row" }, h("div", { class: "grow" }, "Connected", state.gcal.email ? h("div", { class: "meta" }, state.gcal.email) : null),
             act("Disconnect", async () => { await send("GCAL_DISCONNECT"); state.gcal = { connected: false }; rerender(); }, { cls: "btn small secondary" })),
           h("div", { class: "actions" },
             act("Add deadlines", async () => { const r = await send("GCAL_PUSH_DEADLINES"); toast(`Added ${r.count} deadlines`); }, { cls: "btn small soft", busyLabel: "Adding…" }),
             act("Remove deadlines", async () => { const r = await send("GCAL_REMOVE", { kind: "deadline" }); toast(`Removed ${r.count} deadline events`); }, { cls: "btn small soft" })),
-          h("p", { class: "hint" }, "To keep your class times and study plan in Google Calendar, turn it on in My week."))
+          h("p", { class: "hint" }, "To keep your class times and study plan in Google Calendar, turn it on in your Study schedule."))
         : h("div", {}, h("p", { class: "muted desc", style: "margin-top:0" }, "Adds your deadlines, class times and planned study to your own calendar. CampusPilot only changes the events it adds."),
           act("Connect Google Calendar", async () => { await send("GCAL_CONNECT"); state.gcal = await send("GCAL_STATUS"); toast("Google Calendar connected"); rerender(); }, { cls: "btn small block", busyLabel: "Opening Google…" })),
     h("button", { class: "btn small soft block", style: "margin-top:8px", onclick: () => {
@@ -297,24 +266,109 @@ function jupyterSection() {
   return box;
 }
 
-// ---------- Account & sync ----------
-function syncGroup() {
+// ---------- Account: practice (Google) and sync ----------
+async function accountGroup() {
+  const { syncReady, signInAll } = await import("../account.js");
   const st = state.sync || {};
+  const rec = await getKey();
   const ago = (t) => { const m = Math.round((Date.now() - t) / 6e4); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
   const body = [];
-  if (st.ready === false) body.push(h("p", { class: "muted", style: "margin-top:0" }, "Google sign-in isn't set up in this copy of CampusPilot yet. Whoever installed it needs to add a Google sign-in ID (see SETUP-GOOGLE.md)."));
-  else if (!st.account) body.push(
-    h("p", { class: "muted desc", style: "margin-top:0" }, "Sign in to keep everything the same on every computer where you use Chrome: lecture checklists and how well you know them, practice questions and quizzes, My week, your study plan and AI list, What-If calculators, exam dates, settings, and the lecture files CampusPilot has read (not videos)."),
-    act("Sign in with Google", async () => { const r = await send("SYNC_SIGN_IN"); state.sync = await send("SYNC_STATUS"); state.bank = null; toast(`Signed in. Synced ${plural(r.state?.questions || 0, "question")}.`); rerender(); }, { cls: "btn block", busyLabel: "Signing in…" }),
-    h("p", { class: "hint" }, "Your data goes to a private CampusPilot folder in your own Google Drive. It doesn't appear in your files, and only CampusPilot can open it. Nothing goes to any other server."));
-  else body.push(
-    h("div", { class: "row" }, h("div", { class: "grow" }, h("b", {}, st.account.email || "Signed in"),
-      h("div", { class: "meta" }, st.state?.at ? `Synced ${ago(st.state.at)} · ${plural(st.state.questions || 0, "question")}, ${plural(st.state.quizzes || 0, "quiz", "quizzes")}` : "Not synced yet"))),
-    h("div", { class: "actions" },
-      act("Sync now", async () => { await send("SYNC_NOW"); state.sync = await send("SYNC_STATUS"); state.bank = null; toast("Synced"); rerender(); }, { cls: "btn small", ico: "refresh", busyLabel: "Syncing…" }),
-      act("Sign out", async () => { if (!confirm("Sign out? Your data stays on this computer and in your Drive.")) return; await send("SYNC_SIGN_OUT"); state.sync = await send("SYNC_STATUS"); rerender(); }, { cls: "btn small secondary" })),
-    h("p", { class: "hint" }, "Syncs every 30 minutes, after practice, and when anything changes. Lecture files CampusPilot has read (PDFs, slides, documents; never videos) are backed up there too, so your other computers can open them even when Canvas won't. Your Canvas access token (if you added one) and your Gemini key stay on this computer."));
-  return group("sync", "Account & sync", st.account ? st.account.email : "Sign in to sync between computers", ...body);
+  const { ownOther } = await import("../../lib/gemini.js");
+  // practice: on or off, and one button either way
+  body.push(h("div", { class: "row" },
+    h("div", { class: "grow" }, h("b", {}, rec?.key ? "Practice is on" : "Practice is off"),
+      h("div", { class: "meta" }, !rec?.key ? "Turn it on to get practice for every lecture" : ownOther(rec) ? "Using your own API key (Advanced)" : "Connected to Google · free")),
+    rec?.key ? null : h("button", { class: "btn small", onclick: () => import("../aisetup.js").then((m) => m.openAiSetup()) }, "Turn on")));
+  // sync
+  const signedIn = !!st.account;
+  body.push(h("div", { class: "subhead" }, "Sync"));
+  if (!signedIn) {
+    const signIn = (e) => {
+      const b = e.currentTarget; b.disabled = true; b.textContent = "Signing in…";
+      signInAll({ hasKey: !!rec?.key }).then(() => { toast("Signed in. Sync is on.", { ms: 5000 }); rerender(); })
+        .catch((err) => { toast(err.message, { error: true }); b.disabled = false; b.textContent = "Sign in to sync"; });
+    };
+    body.push(syncReady()
+      ? [h("p", { class: "muted desc", style: "margin-top:0" }, "Keep your practice, progress and settings the same on every computer."),
+        h("button", { class: "btn small block google-btn", onclick: signIn }, h("span", { class: "g-mark", "aria-hidden": "true" }, "G"), "Sign in to sync")]
+      : h("p", { class: "muted" }, "Sync isn't available in this copy of CampusPilot."));
+    body.push(h("button", { class: "btn small soft block", style: "margin-top:8px", onclick: (e) => sync(e.currentTarget) }, "Refresh from Canvas"));
+  } else {
+    body.push(
+      h("div", { class: "row" }, h("div", { class: "grow" }, h("b", {}, st.account.email || "Signed in"),
+        h("div", { class: "meta" }, st.state?.at ? `Synced ${ago(st.state.at)}` : "Not synced yet"))),
+      h("div", { class: "actions" },
+        act("Sync now", async () => {
+          await sync().catch(() => {});
+          await send("SYNC_NOW"); state.sync = await send("SYNC_STATUS"); state.bank = null; toast("Synced"); rerender();
+        }, { cls: "btn small", ico: "refresh", busyLabel: "Syncing…" }),
+        act("Sign out", async () => { if (!confirm("Sign out? Your data stays on this computer and in your Drive.")) return; await send("SYNC_SIGN_OUT"); state.sync = await send("SYNC_STATUS"); rerender(); }, { cls: "btn small secondary" })));
+  }
+  const sub = [rec?.key ? "Practice on" : "Practice off", signedIn ? "sync on" : null].filter(Boolean).join(" · ");
+  return group("sync", "Account", sub, ...body.flat());
+}
+
+// Settings › Advanced: the key itself, or the student's own key for any service. Small and quiet.
+async function keySection() {
+  const rec = await getKey();
+  const { ownOther } = await import("../../lib/gemini.js");
+  const { keyKind, originsFor, PRESETS } = await import("../../lib/otherai.js");
+  const box = h("div", {}, h("div", { class: "subhead" }, "Your API key"));
+  if (rec?.key) box.append(h("div", { class: "row" },
+    h("div", { class: "grow" }, h("b", {}, ownOther(rec) ? `${PRESETS[rec.provider]?.name || "Your service"}${rec.model ? ` · ${rec.model}` : ""}` : rec.source === "google" ? "Google key “campuspilot”" : "Google key"),
+      h("div", { class: "meta" }, `Ends in …${String(rec.key).slice(-4)}`)),
+    rec.project ? h("a", { class: "linkish", href: consoleUrl(rec.project), target: "_blank", rel: "noopener" }, "Google Cloud") : null,
+    h("button", { class: "linkish", onclick: async () => {
+      if (!confirm("Remove the key? Practice stops until you turn it on again.")) return;
+      await clearKey(); await saveSettings({ aiProvider: "" });
+      toast("Key removed.", { ms: 5000 }); rerender();
+    } }, "Remove")));
+  const key = h("input", { type: "password", placeholder: "Paste any API key", "aria-label": "API key", autocomplete: "off", spellcheck: "false" });
+  const model = h("input", { type: "text", placeholder: "Model name (for keys from other services)", "aria-label": "Model name" });
+  const base = h("input", { type: "text", placeholder: "Service address (optional)", "aria-label": "Service address" });
+  const status = h("div", { class: "hint", role: "status" });
+  box.append(h("details", { class: "adv" }, h("summary", {}, rec?.key ? "Use a different key" : "Use your own API key"),
+    h("p", { class: "hint" }, "Works with Google, OpenAI, Anthropic and services that work like OpenAI's. Keys from other services can't read slide images or handwriting, so some features may not work as expected."),
+    key, model, base,
+    act("Use this key", async () => {
+      const k = key.value.trim();
+      if (!k) throw new Error("Paste a key first.");
+      const kind = keyKind(k);
+      if (kind === "gemini") {
+        const { checkKey, setKey, ORIGINS } = await import("../../lib/gemini.js");
+        await chrome.permissions.request({ origins: ORIGINS }).catch(() => false);
+        const pick = await checkKey(k);
+        await setKey({ key: k, source: "pasted", ...pick, modelsAt: Date.now() });
+      } else {
+        if (!model.value.trim()) throw new Error("Type the model name to use with this key.");
+        const r = { key: k, source: "own", provider: kind, model: model.value.trim(), base: base.value.trim() || null };
+        if (!(await chrome.permissions.request({ origins: originsFor(r) }).catch(() => false))) throw new Error("CampusPilot needs access to that service.");
+        const { ownGenerate } = await import("../../lib/otherai.js");
+        status.textContent = "Checking…";
+        await ownGenerate(r, [{ role: "user", parts: [{ text: "Reply with the word ok." }] }]);
+        const { setKey } = await import("../../lib/gemini.js");
+        await setKey(r);
+      }
+      await saveSettings({ aiProvider: "gemini-key", onboarded: true, termsAccepted: state.settings.termsAccepted || Date.now() });
+      toast("Key saved. Practice is on.", { ms: 5000 }); rerender();
+    }, { cls: "btn small block", busyLabel: "Checking…", attrs: { style: "margin-top:6px" } }),
+    status));
+  return box;
+}
+
+// ---------- Usage ----------
+// One rough percentage: whichever kind of request is closest to its daily limit. Nothing exact, no request counts.
+async function usageGroup() {
+  const rec = await getKey();
+  if (!rec?.key) return null;
+  const { usagePercent } = await import("../../lib/gemini.js");
+  const { resetTime } = await import("../mastery.js");
+  const pct = await usagePercent();
+  return group("usage", "Usage", `${pct}% used today`,
+    h("div", { class: "usage" },
+      h("div", { class: "row" }, h("b", { class: "grow" }, "Usage today"), h("b", {}, `${pct}%`)),
+      h("div", { class: "usage-bar" + (pct >= 90 ? " high" : ""), role: "progressbar", "aria-valuenow": String(pct), "aria-valuemin": "0", "aria-valuemax": "100", "aria-label": "Usage today" }, h("i", { style: `width:${Math.max(2, pct)}%` })),
+      h("small", { class: "muted" }, `Resets at ${resetTime()}`)));
 }
 
 // ---------- Lecture videos (Panopto) ----------
@@ -334,49 +388,11 @@ function videoSection() {
         await saveSettings({ videoHost: host }); state.videoCache = {}; toast("Connected. Recordings show on each course's Lectures page."); rerender();
       } }, s.videoHost ? "Update" : "Connect"),
       s.videoHost ? h("button", { class: "btn small secondary", onclick: async () => { await chrome.permissions.remove({ origins: [`https://${s.videoHost}/*`] }).catch(() => {}); await saveSettings({ videoHost: "" }); state.videoCache = {}; rerender(); } }, "Disconnect") : null),
-    h("div", { class: "field" }, "Playback speed"),
-    toggle("Speed control on videos and audio", "A small control on each lecture video or audio player, 0.25x to 16x. Keys: S slower, D faster, R reset. Changes playback speed only; nothing is skipped.", s.videoSpeedOn !== false, (v) => saveSettings({ videoSpeedOn: v })),
-    speedControl(),
-    toggle("Also on YouTube and Kaltura videos", "For lecture videos hosted there (asks for access to those sites)", !!s.videoSpeedMore, async (v, e) => {
-      if (v && !(await chrome.permissions.request({ origins: ["https://www.youtube.com/*", "https://www.youtube-nocookie.com/*", "https://*.kaltura.com/*"] }).catch(() => false))) { e.target.checked = false; return; }
-      await saveSettings({ videoSpeedMore: v });
-    }),
-    toggle("On every website", "Any video or audio anywhere, including mp3 files opened in a tab (asks for access to all sites; CampusPilot only adds the speed control there)", !!s.videoSpeedEverywhere, async (v, e) => {
-      if (v && !(await chrome.permissions.request({ origins: ["https://*/*", "http://*/*"] }).catch(() => false))) { e.target.checked = false; return; }
-      await saveSettings({ videoSpeedEverywhere: v });
-    }),
-    h("p", { class: "hint" }, s.videoSpeedEverywhere ? "Works on every website. For audio or video files on your computer, also turn on “Allow access to file URLs” for CampusPilot in chrome://extensions." : s.videoHost ? `Works on Canvas and ${s.videoHost}.` : "Works on Canvas, and on your lecture video site once it's connected above."),
-    h("p", { class: "hint" }, "Above about 4x, Chrome mutes the sound; 16x is the most Chrome allows."));
+    h("p", { class: "hint" }, "Playback speed (up to 16x) is under Advanced › Video speed."));
   return box;
 }
 
 // ---------- Gradescope ----------
-// "Turned in on Gradescope" checking: when it last ran, what it found, and anything it couldn't match, with Check now.
-function turnedInStatus() {
-  const box = h("div", { class: "gs-check" });
-  const draw = (c) => {
-    const when = c?.at ? new Date(c.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-    const lines = [];
-    if (!c) lines.push(h("div", { class: "meta" }, "Not checked yet."));
-    else if (c.state === "login") lines.push(h("div", { class: "note" }, "Gradescope wants you to log in, so CampusPilot can't see what you've turned in. ", h("button", { class: "linkish", onclick: () => send("GS_LOGIN") }, "Open Gradescope"), ", log in, then Check now."));
-    else if (c.state === "permission") lines.push(h("div", { class: "note" }, "CampusPilot doesn't have access to gradescope.com. Turn Gradescope off and on again above."));
-    else if (c.state === "off") lines.push(h("div", { class: "meta" }, "Turn Gradescope on for a course above."));
-    else if (c.state === "error") lines.push(h("div", { class: "note" }, `Couldn't check Gradescope: ${c.error}`));
-    else if (!c.courses?.length) lines.push(h("div", { class: "meta" }, `Checked ${when}: nothing open to check.`));
-    else for (const r of c.courses) {
-      lines.push(h("div", { class: "gs-line" }, h("b", {}, r.course || "Course"), " ",
-        !r.linked ? h("span", { class: "bad-text" }, "· couldn't find this course on Gradescope. Open it on Gradescope once (from its Canvas menu), then Check now.")
-          : r.error ? h("span", { class: "bad-text" }, `· ${r.error}`)
-          : h("span", { class: "muted" }, `· ${plural(r.turnedIn, "item")} turned in of ${r.found} on Gradescope`)));
-      if (r.unmatched?.length) lines.push(h("div", { class: "meta", style: "margin:0 0 4px 0" }, `Not found on Gradescope: ${r.unmatched.join(", ")}. If you turned these in elsewhere, tick them done on Home.`));
-    }
-    box.replaceChildren(h("div", { class: "row" }, h("div", { class: "grow" }, h("b", {}, "Turned-in check"), when ? h("div", { class: "meta" }, `Last checked ${when} · every 15 minutes`) : null),
-      act("Check now", async () => { const snap = await send("GS_RECHECK", { force: true, linkFromCanvas: true }); if (snap?.courses) state.snapshot = snap; draw(snap?.gsLastCheck); }, { cls: "btn small soft", busyLabel: "Checking…" })), ...lines);
-  };
-  chrome.storage.local.get("gsLastCheck").then(({ gsLastCheck }) => draw(gsLastCheck));
-  return box;
-}
-
 function gradescopeSection() {
   const GS_ORIGINS = ["https://www.gradescope.com/*"];
   const box = h("div", { style: "margin-top:10px" });
@@ -387,7 +403,6 @@ function gradescopeSection() {
       return;
     }
     const all = state.gsAll;
-    box.append(turnedInStatus());
     box.append(h("div", { class: "row" }, h("div", { class: "grow" }, "Connected", h("div", { class: "meta desc" }, "Each course's Files page has its Gradescope work.")),
       h("button", { class: "btn small secondary", onclick: async () => {
         await chrome.permissions.remove({ origins: GS_ORIGINS });
@@ -428,10 +443,7 @@ function gradescopeSection() {
 // ---------- Data ----------
 
 function dataSection() {
-  const s = state.settings;
-  const snap = visibleSnapshot();
   const out = [];
-
   // Question bank
   const file = h("input", { type: "file", accept: "application/json,.json", hidden: true, onchange: async (e) => {
     const f = e.target.files[0]; e.target.value = ""; if (!f) return;
@@ -439,81 +451,108 @@ function dataSection() {
     catch (err) { toast(err.message || "Couldn't read that file.", { error: true }); }
   } });
   out.push(h("div", { class: "subhead" }, "Practice questions"),
-    h("p", { class: "hint", style: "margin-top:0" }, "To hand your study data to an AI (checklists, what you miss, your week and plan), use Study › Export for AI. To export your Canvas courses, use Courses › Export courses."),
     h("p", { class: "muted desc", style: "margin-top:0" }, state.sync?.account
-      ? `Your questions, quizzes and progress are kept in this browser and synced to your private CampusPilot folder in Google Drive (${state.sync.account.email || "your account"}), so they're the same on every computer you sign in on. A backup file is a copy you keep yourself.`
-      : "Your questions, quizzes and progress are kept in this browser. Sign in (Account & sync) to keep them in your Google Drive too, or save a backup file to move them yourself."),
+      ? "Your questions, quizzes and progress are kept in this browser and synced to your private CampusPilot folder in Google Drive. A backup file is a copy you keep yourself."
+      : "Your questions, quizzes and progress are kept in this browser. Sign in (Account) to keep them in your Google Drive too, or save a backup file to move them yourself."),
     h("div", { class: "actions" },
       act("Save backup", async () => { const list = await allQuestions(); await downloadText(`campuspilot-questions-${today()}.json`, exportBank(list, await allQuizzes()), "application/json"); toast(`Saved ${plural(list.length, "question")}`); }, { cls: "btn small secondary" }),
       h("button", { class: "btn small secondary", onclick: () => file.click() }, "Restore backup"), file),
-    act("Clear all practice progress", async () => { if (!confirm("Delete every practice question and your progress? This can't be undone.")) return; await clearPractice(); state.bank = null; toast("Practice data cleared"); }, { cls: "btn small soft block", attrs: { style: "margin-top:8px" } }));
+    h("p", { class: "hint" }, "To export your Canvas courses, use Courses › Export courses."));
 
-  // Privacy
+  // Privacy, and one place to clear things
   out.push(h("div", { class: "subhead" }, "Privacy"),
-    h("p", { class: "muted desc", style: "margin-top:0" }, "Your data is kept in this browser and, if you sign in, in a private CampusPilot folder in your own Google Drive. Nothing else leaves it until you send something to your AI, add events to your own calendar, or send a problem report. No analytics, no tracking."),
-    act("Forget backup and download history", async () => { await send("RESET_HISTORY"); toast("History cleared. The next backup includes everything."); }, { cls: "btn small soft block" }),
-    act("Clear lecture library", async () => {
-      if (!confirm("Forget everything CampusPilot has read from your lectures? It re-reads them when needed.")) return;
-      await send("LIBRARY_CLEAR"); state.libraryStats = null; state.lectureCache = {}; toast("Library cleared.");
-    }, { cls: "btn small soft block", attrs: { style: "margin-top:6px" } }),
-    h("button", { class: "btn small secondary block", style: "margin-top:6px", onclick: async () => {
-      if (!confirm(`Remove all CampusPilot data from this browser, including practice progress? Canvas and your calendar aren't affected.${state.sync?.account ? " You're signed in, so your Google Drive copy stays and comes back on the next sync; sign out first if you want a fresh start here." : ""}`)) return;
-      await send("LIBRARY_CLEAR").catch(() => {}); await clearPractice().catch(() => {}); await chrome.storage.local.clear(); location.reload();
-    } }, "Clear all CampusPilot data"));
+    h("p", { class: "muted desc", style: "margin-top:0" }, "Your data is kept in this browser and, if you sign in, in a private CampusPilot folder in your own Google Drive. Lecture material goes to Google to curate your practice (see Terms of Use). Nothing else leaves it unless you add events to your own calendar or send a problem report. No analytics, no tracking."),
+    clearPicker());
   return out;
+}
+
+// "Clear data…": tick what to clear, then one button.
+function clearPicker() {
+  const signedIn = !!state.sync?.account;
+  const CHOICES = [
+    ["practice", "Practice questions and progress", "Every lecture's practice, question, flashcard and practice exam, and how well you know each idea. On every computer you sync with.", async () => { await clearPractice(); state.bank = null; state.queueRun = null; }],
+    ["library", "What CampusPilot read from your lectures", "It reads them again when needed", async () => { await send("LIBRARY_CLEAR"); state.libraryStats = null; state.lectureCache = {}; }],
+    ["files", "Lecture files saved on this computer", "Downloaded again when needed", async () => { const { clearFiles } = await import("../../lib/filecache.js"); await clearFiles(); }],
+    signedIn ? ["drive", "Lecture files backed up to Google Drive", "Your study data in Drive stays", async () => { await send("DRIVE_FILES_CLEAR"); }] : null,
+    ["history", "Backup and download history", "The next course backup includes everything again", async () => { await send("RESET_HISTORY"); }],
+  ].filter(Boolean);
+  const picked = new Set();
+  const all = h("input", { type: "checkbox" });
+  const go = h("button", { class: "btn small block", disabled: true, style: "margin-top:8px" }, "Clear");
+  const boxes = CHOICES.map(([id, title, sub]) => h("label", {}, h("input", { type: "checkbox", onchange: (e) => { e.target.checked ? picked.add(id) : picked.delete(id); upd(); } }),
+    h("span", { class: "grow" }, h("b", {}, title), h("br"), h("small", { class: "muted" }, sub))));
+  const upd = () => {
+    boxes.forEach((b) => { b.querySelector("input").disabled = all.checked; });
+    go.disabled = !all.checked && !picked.size;
+    go.textContent = all.checked ? "Clear all CampusPilot data" : picked.size ? `Clear ${plural(picked.size, "item")}` : "Clear";
+  };
+  all.onchange = upd;
+  go.onclick = async () => {
+    if (all.checked) {
+      if (!confirm(`Remove all CampusPilot data from this browser, including practice progress? Canvas and your calendar aren't affected.${signedIn ? " You're signed in, so your Google Drive copy stays and comes back on the next sync; sign out first if you want a fresh start here." : ""}`)) return;
+      await send("LIBRARY_CLEAR").catch(() => {}); await clearPractice().catch(() => {}); await chrome.storage.local.clear(); location.reload();
+      return;
+    }
+    const list = CHOICES.filter(([id]) => picked.has(id));
+    if (!confirm(`Clear ${list.map(([, t]) => t.toLowerCase()).join(", ")}? This can't be undone.`)) return;
+    go.disabled = true; go.textContent = "Clearing…";
+    for (const [, , , run] of list) await run().catch((e) => toast(e.message, { error: true }));
+    toast("Cleared."); rerender();
+  };
+  return h("details", { class: "adv clear-pick" }, h("summary", {}, "Clear data…"),
+    h("div", { class: "checks" }, ...boxes,
+      h("label", { class: "clear-all" }, all, h("span", { class: "grow" }, h("b", {}, "Everything"), h("br"), h("small", { class: "muted" }, "All CampusPilot data in this browser, then a fresh start")))),
+    go);
 }
 
 // ---------- Canvas look ----------
 async function setLook(patch) {
   await saveSettings({ look: { ...currentLook(), ...patch } });
-  document.getElementById("look-card")?.replaceWith(lookCard());
+  const card = await lookCard();
+  document.getElementById("look-card")?.replaceWith(card);
 }
 
+// The preview always shows the same example course, so every choice is easy to see.
+const SAMPLE = { id: "sample", name: "Intro to Statistics", code: "PSTAT 120B", score: 91.4, grade: "A-", color: "#2d7d6e", due: 2,
+  work: [["Problem Set 6", "Tomorrow"], ["Lab 4: Confidence intervals", "Fri"]] };
 function lookPreview(look) {
   const dark = isDarkTheme(look.theme);
   const r = { square: 4, rounded: 12, extra: 20 }[look.radius] ?? 12;
-  const snap = visibleSnapshot();
-  const course = snap?.courses[0] || { id: 0, name: "Your course", code: "Sync Canvas to see your courses", assignments: [] };
-  const work = snap ? openWork(snap, { daysAhead: 14 }) : [];
-  const dueThisWeek = (course.assignments || []).filter((a) => a.due_at && !a.submitted && Date.parse(a.due_at) > Date.now() && Date.parse(a.due_at) < Date.now() + 7 * DAY).length;
-  const graded = (course.assignments || []).some((a) => a.graded) || (course.current_score ?? 0) > 0;
   const accent = look.accent || (dark ? "#7ab8ff" : "#0770a3");
-  const own = look.courseColors?.[course.id];
-  const none = look.cardColor === "none" || own === "none";
-  const color = (own && own !== "none" ? own : null) || state.snapshot?.colors?.[course.id] || "#2d7d6e";
+  const firstId = visibleSnapshot()?.courses?.[0]?.id;
+  const own = firstId != null ? look.courseColors?.[firstId] : null;
+  const none = own === "none";
+  const color = (own && own !== "none" ? own : null) || SAMPLE.color;
   const liquidDark = look.theme === "liquid-dark", liquid = look.theme === "liquid" || liquidDark;
   const minimal = look.cardMinimal || look.cardStyle === "minimal";
   const scale = Math.min(140, Math.max(70, look.cardSize || 100)) / 100;
   const heroH = minimal ? 6 : Math.round(54 * scale);
   const overlay = { gradient: "linear-gradient(135deg, rgba(255,255,255,.28), rgba(255,255,255,0) 45%, rgba(0,0,0,.28))",
     glass: "radial-gradient(120% 90% at 0% 0%, rgba(255,255,255,.45), rgba(255,255,255,0) 55%), radial-gradient(90% 80% at 100% 100%, rgba(0,0,0,.25), rgba(0,0,0,0) 60%)" }[look.cardStyle] || "none";
-  const bg = liquidDark ? "radial-gradient(160px 110px at 10% 0%, #14244a, transparent 70%), radial-gradient(160px 120px at 100% 0%, #3a1840, transparent 65%), radial-gradient(200px 120px at 55% 120%, #0e3a34, transparent 70%), #0b0f1a"
-    : liquid ? "radial-gradient(160px 110px at 10% 0%, #bfe0ff, transparent 70%), radial-gradient(160px 120px at 100% 0%, #ffd6ea, transparent 65%), radial-gradient(200px 120px at 55% 120%, #d3fbe6, transparent 70%), #eef3fa"
-    : { dark: "#1b1c1e", midnight: "#08090a", dim: "#2e2f31", paper: "#f7f1e6" }[look.theme] || "#f5f6f8";
-  const cardBg = liquidDark ? "rgba(20,24,38,.6)" : liquid ? "rgba(255,255,255,.45)" : dark ? "#232427" : look.theme === "paper" ? "#fffaf0" : "#fff";
+  const bg = liquidDark ? "radial-gradient(180px 110px at 10% 0%, rgba(40,96,220,.42), transparent 70%), radial-gradient(160px 110px at 104% 30%, rgba(80,110,190,.26), transparent 70%), radial-gradient(220px 120px at 45% 120%, rgba(26,64,160,.34), transparent 70%), linear-gradient(180deg, #0b0d13, #050609)"
+    : liquid ? "radial-gradient(180px 110px at 10% 0%, rgba(110,165,255,.5), transparent 70%), radial-gradient(160px 110px at 104% 30%, rgba(255,196,160,.45), transparent 70%), radial-gradient(220px 120px at 45% 120%, rgba(150,180,255,.42), transparent 70%), linear-gradient(180deg, #f3f6fb, #ebeef5)"
+    : { dark: "#1b1c1e", midnight: "#08090a" }[look.theme] || "#f5f6f8";
+  const cardBg = liquidDark ? "rgba(255,255,255,.08)" : liquid ? "rgba(255,255,255,.56)" : dark ? "#232427" : "#fff";
   const ink = dark ? "#e8eaed" : "#2d3b45";
   const font = FONTS[look.font]?.css || "Lato, system-ui, sans-serif";
-  const dotColor = (id) => { const c = state.settings.look?.courseColors?.[id]; return c && c !== "none" ? c : snap?.colors?.[id] || "#8a8a8a"; };
   return h("div", { class: "look-preview", style: `background:${bg};font-family:${font}`, "aria-label": "Preview" },
-    h("div", { class: "lp-nav", style: `background:${liquidDark ? "rgba(12,16,28,.78)" : liquid ? "rgba(28,36,58,.62)" : look.nav || (dark ? "#2a2b2e" : "#394b58")}` }, h("span"), h("span"), h("span")),
+    h("div", { class: "lp-nav", style: `background:${liquidDark ? "rgba(255,255,255,.07)" : liquid ? "rgba(28,30,38,.55)" : look.nav || (dark ? "#2a2b2e" : "#394b58")}` }, h("span"), h("span"), h("span")),
     h("div", { class: "lp-main" },
       h("div", { class: "lp-card" + (liquid ? " liquid" : "") + (liquidDark ? " dark" : ""), style: `border-radius:${r}px;background:${cardBg};${liquid ? "" : look.cardStyle === "glass" ? "box-shadow:0 10px 24px -10px rgba(0,0,0,.45)" : minimal ? "box-shadow:none;border:1px solid rgba(127,127,127,.3)" : ""};width:${Math.round(100 * Math.min(1.15, scale))}%;flex:none` },
         h("div", { class: "lp-hero", style: none
           ? `background:${liquid ? "transparent" : "linear-gradient(135deg, rgba(127,127,127,.12), rgba(127,127,127,.03))"};height:${heroH}px;border-radius:${r}px ${r}px 0 0`
           : `background-color:${color};background-image:${minimal ? "none" : liquid ? "linear-gradient(165deg, rgba(255,255,255,.6), rgba(255,255,255,.08) 42%, transparent 60%)" : overlay};opacity:${liquid && !minimal ? .62 : 1};height:${heroH}px;border-radius:${r}px ${r}px 0 0` }),
         h("div", { class: "lp-body" },
-          h("div", { class: "lp-title", style: `color:${none ? ink : color}` }, (course.name || "Course").toUpperCase().slice(0, 22)),
-          h("div", { class: "lp-sub", style: `color:${ink}` }, course.code || ""),
+          h("div", { class: "lp-title", style: `color:${none ? ink : color}` }, SAMPLE.name.toUpperCase()),
+          h("div", { class: "lp-sub", style: `color:${ink}` }, SAMPLE.code),
           h("div", { class: "lp-chips" },
-            look.showGrade && course.current_score != null && graded ? h("span", { class: "lp-chip", style: dark ? "background:#2c2f35;color:#e8eaed" : "" }, h("i", { style: `background:${color}` }),
-              `${Math.round(course.current_score * 10) / 10}%${course.current_grade ? " " + course.current_grade : ""}`) : null,
-            look.showDue && dueThisWeek ? h("span", { class: "lp-chip due", style: dark ? "background:#3e2e14;color:#ffc46b" : "" }, `${dueThisWeek} due this week`) : null))),
+            look.showGrade ? h("span", { class: "lp-chip", style: dark ? "background:#2c2f35;color:#e8eaed" : "" }, h("i", { style: `background:${color}` }), `${SAMPLE.score}% ${SAMPLE.grade}`) : null,
+            look.showDue ? h("span", { class: "lp-chip due", style: dark ? "background:#3e2e14;color:#ffc46b" : "" }, `${SAMPLE.due} due this week`) : null))),
       h("div", { class: "lp-due" + (liquid ? " liquid" : "") + (liquidDark ? " dark" : ""), style: `border-radius:${Math.min(r, 14)}px;background:${cardBg};color:${ink}` },
         h("div", { class: "lp-due-head", style: `background:${dark || liquidDark ? "rgba(255,255,255,.06)" : "rgba(0,0,0,.035)"}` }, "Due soon"),
         h("div", { class: "lp-due-tabs" }, h("span", { class: "on", style: `color:${ink}` }, "This week"), h("span", {}, "All")),
-        work.length ? work.slice(0, 2).map((a) => h("div", { class: "lp-due-row" }, h("i", { style: `background:${dotColor(a.course_id)}` }),
-          h("span", { class: "lp-due-name" }, a.name), h("span", { class: "lp-due-when" }, relDue(a.due_at).text)))
-          : h("div", { class: "lp-due-row muted" }, snap ? "Nothing due" : "Sync Canvas first"),
+        SAMPLE.work.map(([name, when]) => h("div", { class: "lp-due-row" }, h("i", { style: `background:${color}` }),
+          h("span", { class: "lp-due-name" }, name), h("span", { class: "lp-due-when" }, when))),
         h("div", { class: "lp-due-foot", style: `color:${accent}` }, "See all →"))));
 }
 
@@ -525,11 +564,14 @@ function swatchRow(current, onPick, label) {
     h("label", { class: "sw-btn custom", title: "Custom color" }, "＋", custom));
 }
 
-function lookCard() {
+async function lookCard() {
   const look = currentLook();
   if (look.cardStyle === "minimal") { look.cardStyle = "classic"; look.cardMinimal = true; }
   const segL = (key, options) => seg(options, look[key], (v) => setLook({ [key]: v }));
   const tog = (key, title, sub) => toggle(title, sub, !!look[key], (v) => setLook({ [key]: v }));
+  // Another extension themes Canvas (seen in the last two weeks): the choice to keep CampusPilot's theme anyway.
+  const { otherTheme } = await chrome.storage.local.get("otherTheme");
+  const other = otherTheme?.names?.length && Date.now() - (otherTheme.at || 0) < 14 * 864e5 ? otherTheme.names.join(" and ") : null;
   const courses = (state.snapshot?.courses || []).filter((c) => !(state.settings.hiddenCourses || []).includes(c.id));
   const courseRows = courses.map((c) => {
     const own = look.courseColors?.[c.id];
@@ -538,21 +580,10 @@ function lookCard() {
       h("input", { type: "color", value: cur, "aria-label": `${c.name} color`, onchange: (e) => setLook({ courseColors: { ...(look.courseColors || {}), [c.id]: e.target.value } }) }),
       h("span", { class: "grow" }, c.name, own === "none" ? h("small", { class: "muted" }, " · no color") : null),
       own !== "none" ? h("button", { class: "btn small secondary", title: "No color for this course", onclick: (e) => { e.preventDefault(); setLook({ courseColors: { ...(look.courseColors || {}), [c.id]: "none" } }); } }, "No color") : null,
-      look.courseColors?.[c.id] ? h("button", { class: "btn small soft", onclick: (e) => { e.preventDefault(); const cc = { ...look.courseColors }; delete cc[c.id]; setLook({ courseColors: cc }); } }, "Reset") : null);
+      own ? h("button", { class: "btn small soft", onclick: (e) => { e.preventDefault(); const cc = { ...look.courseColors }; delete cc[c.id]; setLook({ courseColors: cc }); } }, "Reset") : null);
   });
-  return h("div", { id: "look-card" },
-    h("div", { class: "subhead" }, "Theme for Canvas and CampusPilot"),
-    h("p", { class: "muted desc", style: "margin-top:0" }, "Changes show on your open Canvas tabs right away. Pictures keep their real colors."),
-    isDarkTheme(look.theme) ? h("div", { class: "note" }, "The title bar and light border around this panel belong to Chrome, so CampusPilot can't color them. To make them dark too, set Chrome to Dark mode. ",
-      h("button", { class: "linkish", onclick: () => chrome.tabs.create({ url: "chrome://settings/appearance" }) }, "Open Chrome's appearance settings")) : null,
-    lookPreview(look),
-    h("div", { class: "seg wrap", role: "group", "aria-label": "Theme" }, THEMES.map(([v, l]) => h("button", { "aria-pressed": look.theme === v, onclick: () => setLook({ theme: v }) }, l))),
-    h("div", { class: "field" }, "Accent color (links, buttons)"),
-    swatchRow(look.accent, (c) => setLook({ accent: c }), "Accent"),
-    h("div", { class: "field" }, "Navigation bar"),
-    swatchRow(look.nav, (c) => setLook({ nav: c }), "Navigation bar"),
-    h("div", { class: "field" }, "Course cards"),
-    segL("cardStyle", [["classic", "Classic"], ["gradient", "Gradient"], ["glass", "Glass"]]),
+  const more = h("details", { class: "adv more-look", style: "margin-top:10px", open: !!state.moreLookOpen, ontoggle: (e) => { state.moreLookOpen = e.target.open; } },
+    h("summary", {}, "More card options"),
     h("div", { class: "slider-row" },
       h("label", { for: "cardSize" }, "Size"),
       h("input", { type: "range", id: "cardSize", min: 70, max: 140, step: 5, value: look.cardSize || 100, "aria-valuetext": `${look.cardSize || 100}%`,
@@ -560,40 +591,53 @@ function lookCard() {
         onchange: (e) => setLook({ cardSize: Number(e.target.value) }) }),
       h("output", { for: "cardSize" }, `${look.cardSize || 100}%`)),
     tog("cardMinimal", "Minimal cards", "No picture area: a thin color strip, the course name and its buttons"),
-    h("div", { style: "height:6px" }),
+    h("div", { class: "field" }, "Corners"),
     segL("radius", [["square", "Square"], ["rounded", "Rounded"], ["extra", "Extra round"]]),
-    h("div", { style: "height:6px" }),
-    segL("cardColor", [["course", "Course colors"], ["none", "No color"]]),
     tog("hideCardImages", "Hide course images", "Show just the course color"),
+    courseRows.length ? h("div", { class: "field" }, "Course colors") : null,
+    courseRows.length ? h("div", { class: "checks" }, courseRows) : null,
+    courseRows.length ? h("p", { class: "hint" }, "Only changes how cards look in your browser; your Canvas colors aren't changed.") : null,
+    h("div", { class: "field" }, "Navigation bar"),
+    swatchRow(look.nav, (c) => setLook({ nav: c }), "Navigation bar"),
+    h("div", { class: "field" }, "Font"),
+    h("select", { "aria-label": "Font", onchange: (e) => setLook({ font: e.target.value }) },
+      Object.entries(FONTS).filter(([k]) => k !== "atkinson" || look.font === "atkinson").map(([k, f]) => h("option", { value: k, selected: look.font === k }, f.label))),
+    h("p", { class: "hint" }, "For an easier-to-read font, turn on Easy-to-read font below."));
+  return h("div", { id: "look-card" },
+    h("div", { class: "subhead" }, "Theme for Canvas and CampusPilot"),
+    h("p", { class: "muted desc", style: "margin-top:0" }, "Changes show on your open Canvas tabs right away. Pictures keep their real colors."),
+    isDarkTheme(look.theme) ? h("div", { class: "note" }, "The title bar and light border around this panel belong to Chrome, so CampusPilot can't color them. To make them dark too, set Chrome to Dark mode. ",
+      h("button", { class: "linkish", onclick: () => chrome.tabs.create({ url: "chrome://settings/appearance" }) }, "Open Chrome's appearance settings")) : null,
+    lookPreview(look),
+    h("div", { class: "seg wrap", role: "group", "aria-label": "Theme" }, THEMES.map(([v, l]) => h("button", { "aria-pressed": look.theme === v, onclick: () => setLook({ theme: v }) }, l))),
+    other ? tog("withOthers", `Keep CampusPilot's theme on Canvas alongside ${other}`, `Off: while ${other} themes Canvas, CampusPilot's Canvas theme steps aside so the two don't clash (this panel keeps its look, and CampusPilot's lists and buttons on Canvas match ${other}'s colors).`) : null,
+    h("div", { class: "field" }, "Accent color (links, buttons)"),
+    swatchRow(look.accent, (c) => setLook({ accent: c }), "Accent"),
+    h("div", { class: "field" }, "Course cards"),
+    segL("cardStyle", [["classic", "Classic"], ["gradient", "Gradient"], ["glass", "Glass"]]),
     tog("showGrade", "Show my grade on cards"),
     tog("showDue", "Show what's due this week on cards"),
-    tog("scrollbars", "Styled scrollbars", "Slim, rounded scrollbars that match your theme"),
-    h("div", { class: "field" }, "Font"),
-    h("select", { "aria-label": "Font", onchange: (e) => setLook({ font: e.target.value }) }, Object.entries(FONTS).map(([k, f]) => h("option", { value: k, selected: look.font === k }, f.label))),
-    courseRows.length ? h("details", { class: "adv", style: "margin-top:10px" }, h("summary", {}, "Course colors"), h("div", { class: "checks" }, courseRows),
-      h("p", { class: "hint" }, "Only changes how cards look in your browser; your Canvas colors aren't changed.")) : null,
+    more,
     h("button", { class: "btn small soft block", style: "margin-top:12px", onclick: () => setLook({ ...DEFAULT_LOOK, courseColors: {} }) }, "Reset to Canvas defaults"));
 }
 
-// Lecture files kept on this computer (lib/filecache.js): how much, and a way to clear them.
+// Lecture files kept on this computer (lib/filecache.js) and their copies in Google Drive. Clearing them: Clear data….
 function savedFilesRow() {
-  const box = h("div", { class: "row", style: "margin-top:10px" });
+  const box = h("div", { class: "saved-files", style: "margin-top:6px" });
   const draw = async () => {
-    const { fileStats, clearFiles } = await import("../../lib/filecache.js");
+    const { fileStats } = await import("../../lib/filecache.js");
     const s = await fileStats().catch(() => ({ count: 0, bytes: 0 }));
-    box.replaceChildren(h("div", { class: "grow" }, h("b", {}, "Lecture files saved on this computer"),
-      h("div", { class: "meta" }, s.count ? `${s.count} file${s.count === 1 ? "" : "s"}, ${fmtBytes(s.bytes)}. Every lecture file CampusPilot reads is kept (never videos), so slides open even when Canvas won't hand them over again.` : "None yet. Each lecture file CampusPilot reads is kept here (never videos).")),
-      s.count ? h("button", { class: "btn small soft", onclick: async () => { if (!confirm("Delete the saved lecture files on this computer? They're downloaded again when needed.")) return; await clearFiles(); draw(); } }, "Clear") : null);
+    const rows = [h("div", {}, h("b", {}, "Lecture files saved on this computer"),
+      h("div", { class: "meta" }, s.count ? `${plural(s.count, "file")}, ${fmtBytes(s.bytes)}. Every lecture file CampusPilot reads is kept (never videos), so slides open even when Canvas won't hand them over again.` : "None yet. Each lecture file CampusPilot reads is kept here (never videos)."))];
     // The copies in Google Drive (sync on): shared by every computer signed in to sync.
     const { syncAccount } = await chrome.storage.local.get("syncAccount");
-    const drive = h("div", { class: "row", style: "margin-top:8px;width:100%" });
-    box.after(drive);
-    box._drive?.remove(); box._drive = drive;
-    if (!syncAccount) { drive.append(h("div", { class: "meta grow" }, "Sign in under Settings › Account & sync and these files are also backed up to your Google Drive, so your other computers have them too.")); return; }
-    const d = await send("DRIVE_FILES_INFO").catch(() => null);
-    drive.append(h("div", { class: "grow" }, h("b", {}, "Backed up to your Google Drive"),
-      h("div", { class: "meta" }, d ? `${d.count} file${d.count === 1 ? "" : "s"}, ${fmtBytes(d.bytes)}, in CampusPilot's private app folder (it doesn't show in your Drive, but counts toward your storage; up to 2 GB). Your other computers get them from here.` : "Couldn't check right now.")),
-      d?.count ? h("button", { class: "btn small soft", onclick: async () => { if (!confirm("Delete the lecture files backed up to Google Drive? Your study data stays.")) return; await send("DRIVE_FILES_CLEAR").catch(() => {}); draw(); } }, "Clear") : null);
+    if (!syncAccount) rows.push(h("div", { class: "meta", style: "margin-top:6px" }, "Sign in under Settings › Account and these files are also backed up to your Google Drive, so your other computers have them too."));
+    else {
+      const d = await send("DRIVE_FILES_INFO").catch(() => null);
+      rows.push(h("div", { style: "margin-top:8px" }, h("b", {}, "Backed up to your Google Drive"),
+        h("div", { class: "meta" }, d ? `${plural(d.count, "file")}, ${fmtBytes(d.bytes)}, in CampusPilot's private app folder (it doesn't show in your Drive, but counts toward your storage; up to 2 GB). Your other computers get them from here.` : "Couldn't check right now.")));
+    }
+    box.replaceChildren(...rows);
   };
   draw();
   return box;

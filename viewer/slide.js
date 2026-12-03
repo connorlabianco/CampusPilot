@@ -1,5 +1,8 @@
 // "Stuck?" opens this page: the lecture at the exact slide where the idea is taught.
 // Reads the lecture file with the student's own Canvas login (read-only) and draws the page with pdf.js.
+import { logError } from "../lib/errlog.js";
+window.addEventListener("error", (e) => logError("viewer", e.error || e.message));
+window.addEventListener("unhandledrejection", (e) => logError("viewer", e.reason));
 import * as pdfjs from "../vendor/pdfjs/pdf.mjs";
 import { getDoc } from "../lib/library.js";
 import { loadFile, getFile } from "../lib/filecache.js";
@@ -9,6 +12,7 @@ pdfjs.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL("vendor/pdfjs/pdf.wo
 const $ = (s) => document.querySelector(s);
 const P = new URLSearchParams(location.search);
 const key = P.get("key") || "";
+let nbLabel = "Cell";
 let page = Math.max(1, Number(P.get("page")) || 1);
 let total = 1, pdf = null, textPages = null;
 
@@ -32,15 +36,17 @@ channel.onmessage = async (e) => {
 
 async function main() {
   showNote(P.get("note"));
+  $("#prev").disabled = true; $("#next").disabled = true;
+  $("#stage").replaceChildren(Object.assign(document.createElement("p"), { className: "muted loading", textContent: "Loading the slides…" }));
   const doc = await getDoc(key).catch(() => null);
   const { settings = {} } = await chrome.storage.local.get("settings");
   const base = String(settings.canvasUrl || "").replace(/\/$/, "");
   const [courseId, kind, id] = key.split(":");
-  if (!doc?.key) return fail("CampusPilot hasn't read this lecture on this computer yet. Open its menu from the lecture list once, then try again.");
+  if (kind === "F" && base) { const a = $("#canvas"); a.href = `${base}/courses/${courseId}/files/${id}`; a.hidden = false; }
+  if (!doc?.key) return fail("This lecture hasn't been read on this computer yet. Open it from the lecture list once, then try again.");
   document.title = `${doc.title} · CampusPilot`;
   $("#title").textContent = doc.title;
-  if (kind === "F" && base) { const a = $("#canvas"); a.href = `${base}/courses/${courseId}/files/${id}`; a.hidden = false; }
-  if (doc.kind === "notebook") return showNotebook(doc);
+  if (doc.kind === "notebook" || doc.kind === "deck") return showNotebook(doc);
   if (doc.kind === "page" && !doc.video) { location.replace(doc.url || `${base}/courses/${courseId}/pages/${encodeURIComponent(id)}`); return; }
   if (doc.video) {
     const t = P.get("time"); const m = t && t.match(/(?:(\d+):)?(\d+):(\d{2})/);
@@ -62,7 +68,7 @@ async function main() {
       }
       pdf = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false }).promise;
       total = pdf.numPages;
-    } catch (e) { pdf = null; useText(doc, `Couldn't load the file (${e.message}). Showing its text instead. Open it once in Canvas, then try again.`); }
+    } catch (e) { pdf = null; useText(doc, "The file couldn't be loaded, so this is its text. Open it in Canvas to see the slide itself."); }
   } else useText(doc);
   page = Math.min(page, total);
   await draw();
@@ -73,10 +79,13 @@ function useText(doc, warn = "") {
   const parts = text.split(/--- (?:Page|Slide|Sheet) \d+ ---\n/).slice(1);
   textPages = parts.length ? parts : [text];
   total = textPages.length;
-  if (warn) $("#sub").textContent = warn;
+  if (warn) { $("#sub").textContent = warn; $("#canvas").classList.remove("ghost"); }
 }
 
+// Nothing to draw until the slides are actually here (the arrows and keys do nothing before that).
+const ready = () => !!(pdf || textPages);
 async function draw() {
+  if (!ready()) return;
   $("#pos").textContent = `Slide ${page} of ${total}`;
   $("#prev").disabled = page <= 1; $("#next").disabled = page >= total;
   const stage = $("#stage");
@@ -103,28 +112,39 @@ async function draw() {
 // A JupyterHub notebook: every cell in order (code, outputs, plots), scrolled to the cell the question is about.
 let nbCells = null;
 function showNotebook(doc) {
-  const a = $("#canvas"); a.href = doc.url; a.textContent = "Open in JupyterHub"; a.hidden = !doc.url;
-  const lead = $("#note b"); if (lead) lead.textContent = "This cell explains: ";
+  // also slides written on the hub (Quarto, Markdown, HTML): same layout, one block per slide
+  const deck = doc.kind === "deck", label = deck ? (doc.unit === "page" ? "Page" : "Slide") : "Cell";
+  nbLabel = label;
+  const a = $("#canvas"); a.href = doc.url; a.textContent = deck ? "Open the slides" : "Open in JupyterHub"; a.hidden = !doc.url;
+  const lead = $("#note b"); if (lead) lead.textContent = `This ${label.toLowerCase()} explains: `;
   const figs = new Map((doc.figures || []).map((f) => [f.name, f.url]));
   const text = String(doc.text || "").split("\n--- Data files used ---\n")[0];
-  const parts = text.split(/--- Cell (\d+) ---\n/);
+  const parts = text.split(/--- (?:Cell|Slide|Page) (\d+) ---\n/);
+  // a slide's picture: ![caption](figures/plot.png) → the picture read from the hub, if it was
+  const figFor = (src) => { const base = String(src).split("/").pop(); for (const [name, url] of figs) if (name.endsWith(` - ${base}`)) return url; return null; };
   nbCells = new Map();
   const list = document.createElement("div"); list.className = "nb";
   for (let i = 1; i < parts.length; i += 2) {
     const n = Number(parts[i]);
     const cell = document.createElement("section"); cell.className = "nb-cell"; cell.id = `cell-${n}`;
-    const head = document.createElement("div"); head.className = "nb-n"; head.textContent = `Cell ${n}`;
+    const head = document.createElement("div"); head.className = "nb-n"; head.textContent = `${label} ${n}`;
     const body = document.createElement("div"); body.className = "nb-body";
     // Plots: the figure markers become the pictures themselves.
-    for (const chunk of (parts[i + 1] || "").split(/(\[Figure: "[^"]+" \(attached\)\])/)) {
+    for (const chunk of (parts[i + 1] || "").split(/(\[Figure: "[^"]+" \(attached\)\]|!\[[^\]]*\]\([^)\s]+[^)]*\))/)) {
       const m = chunk.match(/^\[Figure: "([^"]+)" \(attached\)\]$/);
+      const md = chunk.match(/^!\[([^\]]*)\]\(([^)\s]+)/);
       if (m && figs.has(m[1])) { const img = document.createElement("img"); img.src = figs.get(m[1]); img.alt = `Plot from cell ${n}`; body.append(img); }
+      else if (md) { const u = figFor(md[2]); if (u) { const img = document.createElement("img"); img.src = u; img.alt = md[1] || `Picture on slide ${n}`; body.append(img); } }
       else if (chunk.trim()) {
         // Markdown headings become headings; everything else goes through the usual text/code/math renderer.
-        for (const piece of chunk.trim().split(/^(#{1,6} [^\n]+)$/m)) {
-          const hd = piece.match(/^#{1,6} (.+)$/);
-          if (hd) body.append(Object.assign(document.createElement("div"), { className: "nb-h", textContent: hd[1] }));
-          else if (piece.trim()) body.append(rich(piece.trim()));
+        // (never inside a code block, where "# ..." is a comment)
+        for (const block of chunk.trim().split(/((?:```|~~~)[\s\S]*?(?:```|~~~))/)) {
+          if (/^(```|~~~)/.test(block)) { body.append(rich(block)); continue; }
+          for (const piece of block.split(/^(#{1,6} [^\n]+)$/m)) {
+            const hd = piece.match(/^#{1,6} (.+)$/);
+            if (hd) body.append(Object.assign(document.createElement("div"), { className: "nb-h", textContent: hd[1] }));
+            else if (piece.trim()) body.append(rich(piece.trim()));
+          }
         }
       }
     }
@@ -139,7 +159,7 @@ function showNotebook(doc) {
 function drawCell() {
   const ns = [...nbCells.keys()].sort((x, y) => x - y);
   if (!nbCells.has(page)) page = ns.find((n) => n >= page) || ns[ns.length - 1] || 1;
-  $("#pos").textContent = `Cell ${page} of ${total}`;
+  $("#pos").textContent = `${nbLabel} ${page} of ${total}`;
   $("#prev").disabled = page <= ns[0]; $("#next").disabled = page >= ns[ns.length - 1];
   for (const [n, el] of nbCells) el.classList.toggle("here", n === page);
   nbCells.get(page)?.scrollIntoView({ block: "start", behavior: "smooth" });
@@ -147,12 +167,22 @@ function drawCell() {
 }
 const stepCell = (dir) => { const ns = [...nbCells.keys()].sort((x, y) => x - y); const i = ns.indexOf(page); const n = ns[i + dir]; if (n != null) { page = n; drawCell(); } };
 
-function fail(msg) { $("#title").textContent = "Couldn't open the lecture"; $("#stage").replaceChildren(Object.assign(document.createElement("p"), { className: "error", textContent: msg })); }
+// Never a blank page: say what happened, and offer the lecture in Canvas when there's a link to it.
+function fail(msg) {
+  $("#title").textContent = "Couldn't open the lecture";
+  const box = Object.assign(document.createElement("div"), { className: "fail" });
+  box.append(Object.assign(document.createElement("p"), { className: "error", textContent: msg }));
+  const a = $("#canvas");
+  if (a && a.href && !a.hidden) box.append(Object.assign(document.createElement("a"), { className: "btn", href: a.href, target: "_blank", rel: "noopener", textContent: "Open in Canvas" }));
+  $("#stage").replaceChildren(box);
+  $("#prev").disabled = true; $("#next").disabled = true;
+}
 
-$("#prev").onclick = () => { if (nbCells) return stepCell(-1); if (page > 1) { page--; draw(); } };
-$("#next").onclick = () => { if (nbCells) return stepCell(1); if (page < total) { page++; draw(); } };
+$("#prev").onclick = () => { if (nbCells) return stepCell(-1); if (ready() && page > 1) { page--; draw(); } };
+$("#next").onclick = () => { if (nbCells) return stepCell(1); if (ready() && page < total) { page++; draw(); } };
 document.addEventListener("keydown", (e) => {
   if (nbCells) { if (e.key === "ArrowLeft") stepCell(-1); if (e.key === "ArrowRight") stepCell(1); return; }
+  if (!ready()) return;
   if (e.key === "ArrowLeft" && page > 1) { page--; draw(); }
   if (e.key === "ArrowRight" && page < total) { page++; draw(); }
 });

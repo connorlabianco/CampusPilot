@@ -110,3 +110,39 @@ html.sp-noscroll { overflow: hidden !important; }
 .ic-DashboardCard__action { position: relative !important; }
 .ic-DashboardCard__action-badge { position: absolute !important; top: -5px !important; right: -7px !important; left: auto !important; bottom: auto !important; margin: 0 !important; transform: none !important; }
 .ic-DashboardCard__action-container { margin-top: 6px; }
+
+/* ---------- Working alongside BetterCanvas (content/probe.js sets data-sp-bc and data-sp-scheme) ----------
+   While BetterCanvas's dark mode themes Canvas and CampusPilot's theme steps aside, CampusPilot's cards use
+   BetterCanvas's own colors, so they look like part of the same theme. */
+html[data-sp-bc]:not([data-sp-theme]) :is(.sp-card, .sp-x-panel) {
+  --sp-bg: var(--bcbackground-1, #1e1e1e); --sp-soft: var(--bcbackground-2, #262626); --sp-line: var(--bcborders, #3c3c3c);
+  --sp-ink: var(--bctext-0, #f5f5f5); --sp-muted: var(--bctext-2, #ababab); --sp-accent: var(--sp-user-accent, var(--bclinks, #56caf0)); }
+html[data-sp-bc]:not([data-sp-theme]) .sp-card { box-shadow: none; }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) :is(.sp-card, .sp-x-panel) .sp-due { background: var(--bcbackground-2, #262626); color: var(--bctext-2, #ababab); }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) :is(.sp-card, .sp-x-panel) :is(.sp-late, .sp-now, .sp-score.low) { background: #47201d; color: #ff9b8f; }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) :is(.sp-card, .sp-x-panel) :is(.sp-soon, .sp-score.mid) { background: #3e2e14; color: #ffc46b; }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) :is(.sp-card, .sp-x-panel) :is(.sp-week, .sp-score.good) { background: #173326; color: #7fd8a5; }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) :is(.sp-card, .sp-x-panel) .sp-pill { background: #252c47; color: #a9b6ff; }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) .sp-chip { background: var(--bcbackground-2, #262626); color: var(--bctext-0, #f5f5f5); box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) .sp-chip-due { background: #3e2e14; color: #ffc46b; }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) .sp-chip-due.soon { background: #47201d; color: #ff9b8f; }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) .sp-module-quiz { background: var(--bcbackground-1, #1e1e1e); }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) .sp-x { background: rgba(0,0,0,.55); }
+
+/* BetterCanvas recolors every button, link and heading on the page with !important: CampusPilot's keep theirs. */
+html[data-sp-bc] :is(.sp-card, .sp-x-panel) :is(.sp-icon, .sp-tab, .sp-x-tab, .sp-link.sp-muted, .sp-x-group h3, .sp-details summary) { color: var(--sp-muted) !important; }
+html[data-sp-bc] :is(.sp-card, .sp-x-panel) :is(.sp-icon:hover, .sp-tab.on, .sp-x-tab.on, a.sp-name, .sp-x-chip, .sp-title) { color: var(--sp-ink) !important; }
+html[data-sp-bc] :is(.sp-card, .sp-x-panel) .sp-link:not(.sp-muted) { color: var(--sp-accent) !important; }
+html[data-sp-bc] :is(.sp-card, .sp-x-panel) .sp-x-chip.on { color: var(--sp-bg) !important; }
+html[data-sp-bc] :is(.sp-card, .sp-x-panel) .sp-x-tools input[type=search] { background: var(--sp-bg) !important; color: var(--sp-ink) !important; border: 1px solid var(--sp-line) !important; }
+html[data-sp-bc] .sp-chips :is(a, b, span) { color: inherit !important; }
+html[data-sp-bc] .sp-fab { color: #fff !important; }
+html[data-sp-bc] .sp-module-quiz { color: var(--sp-user-accent, #2f6fed) !important; }
+html[data-sp-bc][data-sp-scheme="dark"]:not([data-sp-theme]) .sp-module-quiz { color: var(--sp-user-accent, var(--bclinks, #56caf0)) !important; border-color: currentColor; }
+
+/* BetterCanvas already shows a grade or the assignments due on a course card: CampusPilot doesn't add a second. */
+.ic-DashboardCard:has(.bettercanvas-card-grade) .sp-chip-grade,
+.ic-DashboardCard:has(.bettercanvas-card-assignment) .sp-chip-due { display: none !important; }
+.ic-DashboardCard:has(.bettercanvas-card-grade):has(.bettercanvas-card-assignment) .sp-chips { display: none !important; }
+.ic-DashboardCard:has(.bettercanvas-card-grade) .sp-chips:not(:has(.sp-chip-due)),
+.ic-DashboardCard:has(.bettercanvas-card-assignment) .sp-chips:not(:has(.sp-chip-grade)) { display: none !important; }

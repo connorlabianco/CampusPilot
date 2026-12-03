@@ -60,7 +60,7 @@ html.sp-panel .grade-ledger .btn { min-height: 32px; padding: 6px 12px; }
 html.no-help .sp-help { display: none !important; }
 
 /* Your grade */
-.sp-sum .sp-top { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 10px; align-items: stretch; }
+.sp-sum .sp-top { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
 .sp-sum .res { border: 0 !important; padding: 0; }
 .sp-sum .res.main .big { font-size: 1.85rem; line-height: 1.15; color: var(--ink); white-space: nowrap; }
 .sp-sum .res.main .grade-chip { font-size: .85rem; margin-left: 6px; border-width: 1.5px; padding: 0 8px; }
@@ -110,3 +110,15 @@ html.no-help .sp-help { display: none !important; }
 .sp-sum .sp-canvas { font-size: max(12px, .85rem); color: var(--muted); margin-top: -4px; }
 .grade-ledger .sp-link { all: unset; cursor: pointer; color: var(--pen); text-decoration: underline; text-underline-offset: 2px; }
 .grade-ledger .sp-link:focus-visible { outline: 2px solid var(--pen); outline-offset: 2px; border-radius: 3px; }
+
+/* Current grade (Canvas) and What if, side by side and the same size */
+.sp-sum .sp-top .res.main .big { font-size: 1.6rem; }
+.sp-sum .sp-top .res .note { margin-top: 2px; }
+.sp-sum .sp-whatif { border-left: 1px solid var(--rule) !important; padding-left: 10px !important; }
+.sp-sum .sp-whatif .big { color: var(--pen) !important; }
+/* No bar or legend in the panel: worst case, best case and "if I score" say it in numbers */
+.sp-sum .bar, .sp-sum .legend { display: none !important; }
+.sp-sum .sp-range { border-top: 1px solid var(--rule); }
+/* What the target needs, next to the Target field */
+.sp-need-inline { font-size: max(12px, .85rem); color: var(--muted); font-variant-numeric: tabular-nums; }
+.sp-need-inline.warn { color: var(--p-bad, #c0392b); }

@@ -56,7 +56,7 @@
   }
 
   function clear() { document.querySelectorAll(".sp-cal-layer").forEach((x) => x.remove()); }
-  const line = (e) => `${nice(toMin(e.start))}–${nice(toMin(e.end))}  ${e.kind === "study" ? "Study time" : e.title}`;
+  const line = (e) => `${nice(toMin(e.start))}–${nice(toMin(e.end))}  ${e.kind === "study" ? e.title || "Study time" : e.title}`;
 
   function drawWeek(G) {
     if (getComputedStyle(G.grid).position === "static") G.grid.style.position = "relative";
@@ -75,7 +75,7 @@
       if (e.kind !== "study") {
         div.append(el("b", "", e.title), el("span", "", `${nice(toMin(e.start))}–${nice(toMin(e.end))}${e.sub ? ` · ${e.sub}` : ""}`));
       } else div.append(el("span", "", "Study time"));
-      div.title = `${e.kind === "study" ? "Study time" : e.title} (CampusPilot) ${nice(toMin(e.start))}–${nice(toMin(e.end))}`;
+      div.title = `${e.kind === "study" ? e.title || "Study time" : e.title} (CampusPilot) ${nice(toMin(e.start))}–${nice(toMin(e.end))}`;
       layer.append(div);
     }
     G.grid.append(layer);
@@ -123,7 +123,7 @@
     for (const e of rows) {
       const row = el("div", `sp-cal-row sp-${e.kind}${e.done ? " sp-done" : ""}`);
       if (e.color) row.style.setProperty("--sp-c", e.color);
-      row.append(el("span", "sp-cal-time", `${nice(toMin(e.start))}–${nice(toMin(e.end))}`), el("b", "", e.kind === "study" ? "Study time" : e.title));
+      row.append(el("span", "sp-cal-time", `${nice(toMin(e.start))}–${nice(toMin(e.end))}`), el("b", "", e.kind === "study" ? e.title || "Study time" : e.title));
       if (e.kind === "class" || e.kind === "office") row.append(el("small", "", e.kind === "office" ? "office hours" : "class"));
       box.append(row);
     }
@@ -168,8 +168,8 @@
         list.append(el("h4", "", dayName(date)));
         any += dayRows(day, list);
       }
-      if (!any) list.append(el("p", "sp-cal-empty", "Nothing here yet. Mark study time on My week, then make a study plan from CampusPilot's Home tab."));
-      else if (!soonData?.hasPlan) list.append(el("p", "sp-cal-empty", "This is your study time and classes. Make a study plan from CampusPilot's Home tab to fill the study time with what to work on."));
+      if (!any) list.append(el("p", "sp-cal-empty", "Nothing here yet. Set your study times in CampusPilot (Home › Study now)."));
+      else if (!soonData?.hasPlan) list.append(el("p", "sp-cal-empty", "This is your study time and classes. Your study plan fills the study time with what to work on."));
       panel.append(list);
       if (on && !shownOn) panel.append(el("p", "sp-cal-empty", agenda() ? "Agenda view lists Canvas's own events only. Your plan is drawn on the Month, Week and Day views." : "CampusPilot couldn't line up with this calendar view, so nothing is drawn on it. The list above is still your plan."));
       const sw = (label, val, key) => {
@@ -181,7 +181,7 @@
       };
       panel.append(sw("Show it on the calendar", on, "on"), sw("Cleaner calendar look", clean, "clean"));
       const foot = el("div", "sp-cal-foot");
-      const week = el("button", "sp-cal-link", "Open My week"); week.type = "button"; week.addEventListener("click", () => send("OPEN_WEEK"));
+      const week = el("button", "sp-cal-link", "Open Study schedule"); week.type = "button"; week.addEventListener("click", () => send("OPEN_WEEK"));
       const panelBtn = el("button", "sp-cal-link", "Open CampusPilot"); panelBtn.type = "button"; panelBtn.addEventListener("click", () => { try { chrome.runtime.sendMessage({ type: "OPEN_PANEL" }); } catch { /* reloaded */ } });
       foot.append(week, panelBtn);
       panel.append(foot);
@@ -207,10 +207,12 @@
     if (G) drawWeek(G); else drawMonth(M);
   }
 
-  const soon = () => { clearTimeout(timer); timer = setTimeout(() => draw().catch(() => {}), 250); };
+  let pausedNow = false;
+  (window.__cpPaused || Promise.resolve(false)).then((p) => { pausedNow = p; });
+  const soon = () => { if (pausedNow) return; clearTimeout(timer); timer = setTimeout(() => draw().catch((e) => window.__cpLog?.(e)), 250); };
   new MutationObserver((muts) => { if (muts.some((m) => ![...m.addedNodes, ...m.removedNodes].every(mine) && !mine(m.target))) soon(); })
     .observe(document.body, { childList: true, subtree: true });
   window.addEventListener("resize", soon);
   chrome.storage.onChanged?.addListener?.((ch, area) => { if (area === "local" && (ch.week || ch.plan || ch.planDay || ch.planDone)) { data = null; soonData = null; soon(); } });
-  soon();
+  (window.__cpPaused || Promise.resolve(false)).then((p) => { if (!p) soon(); });
 })();

@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/icon.png" width="96" alt=""></p>
 <h1 align="center">CampusPilot</h1>
-<p align="center">Your Canvas courses, turned into a study coach. Free Chrome extension with free Gemini built in, or the AI you already use.</p>
+<p align="center">Practice tests, flashcards and a planner for Canvas. Free Chrome extension.</p>
 <p align="center">
   <a href="https://chromewebstore.google.com/detail/fimfldjklciihkiipnncdgkbegkkcdim">Chrome Web Store</a> ·
   <a href="https://campuspilot.clabianco.fyi/">Website</a> ·
@@ -13,18 +13,18 @@
 
 ## What it does
 
-- **Your week at a glance:** every deadline across your courses, what changed since you last looked, and exam dates found in your syllabus and announcements.
-- **Lecture mastery:** your AI reads each lecture once and lists everything to learn, slide by slide; CampusPilot checks nothing was skipped, then you learn it in short parts with questions it grades itself (multiple choice with reasons, matching, ordering, calculations with fresh numbers, step-by-step problems, explain-in-your-own-words). The lecture and slide on every question open the lecture right there.
-- **Study now:** one button for ten minutes of the right practice: due reviews first, then the next round of what you're learning. With Gemini, answer keys are checked against your slides, typed explanations are read for you, and questions fit the subject.
-- **Mixed test:** pick lectures and how much each counts; one test from the questions you already have, missed ones first.
-- **My week:** class times your AI finds in your syllabi (with your own section), the study time you mark, deadlines and exams on one weekly calendar. Shown on Canvas's own calendar too, downloadable as a calendar file, or kept in Google Calendar.
-- **Study plan:** pick what you're studying for; your AI sizes each assignment once from its files and sets priorities; CampusPilot fits the work into your study time and moves anything you miss.
-- **Free AI, set up in a minute:** "Sign in with Google" makes your own free Gemini key (CampusPilot shows exactly what it does first), and every answer comes straight back into CampusPilot. Or use the AI you already use: CampusPilot fills in the request, you press Send, and it picks up the answer.
-- **One list for your AI:** every request waiting for your AI in one place, run one after another.
-- **JupyterHub notebooks as lectures:** lecture notebooks from each course's hub get the same checklists and questions, with their outputs, plots and data; homework notebooks help size the study plan.
-- **Focus timer, search across everything, grade calculator, tidy file downloads,** and learning from graded Gradescope work.
+Six areas, all in Chrome's side panel next to Canvas:
 
-No CampusPilot account and no server: your data stays in your browser (plus optional sync, which also backs up your lecture files, to a private app folder in your own Google Drive), and AI requests go straight to the AI you chose. See the [privacy policy](docs/privacy.html).
+- **Practice from your lectures:** every lecture is curated in the background into short rounds of practice, flashcards and a review sheet. Answer keys are checked against the lecture (numbers are worked out by CampusPilot itself), every question cites its file and slide, and missed ideas come back on later days.
+- **Exam prep:** one card per exam with how ready you are, practice exams shaped like your course's own, exam-style problems with step-by-step help, and one button for weak spots.
+- **What's due:** everything due across your courses with new and moved dates marked, an exam countdown, and Gradescope work counted as turned in.
+- **Study schedule:** class times found per course in your syllabus, staff pages and Canvas section; the study time you mark; and a plan, sized from the real assignments, placed in it. On Canvas's calendar, as a calendar file, or in Google Calendar.
+- **Grades:** what-if calculator with weights from Canvas or your syllabus.
+- **Search and connections:** slides by page, recordings by the minute, JupyterHub notebooks as lectures, video speed control, whole-course exports.
+
+Practice is written by Google's Gemini with a free key in the student's own Google account (set up from Google's key page in one click, or by Google sign-in as a fallback); Settings › Advanced takes a key from another service instead. No CampusPilot account and no server: data stays in the browser, plus optional sync (which also backs up lecture files) to a private app folder in the student's own Google Drive. See the [privacy policy](docs/privacy.html).
+
+Before packaging, run `node tools/test-math.mjs` (math rendering and worked-step regression tests).
 
 ## Install
 
@@ -35,9 +35,9 @@ No CampusPilot account and no server: your data stays in your browser (plus opti
 
 | Folder | What's in it |
 | --- | --- |
-| `background.js`, `lib/` | The service worker: Canvas, Gradescope and video readers, mastery, schedule and plan logic, search, sync, focus timer |
+| `background.js`, `lib/` | The service worker: Canvas, Gradescope and video readers, mastery, schedule and plan logic, search, sync, focus timer, and the background curator (`lib/curator.js`) |
 | `sidepanel/` | The side panel (Home, Courses, Study, Settings) |
-| `week/` | My week, the weekly calendar page |
+| `week/` | Study schedule, the weekly calendar page |
 | `content/` | Small scripts on Canvas pages (themes, to-do lists, video speed, the calendar overlay) |
 | `viewer/` | The slide viewer the lecture links open |
 | `grades/` | The grade calculator |

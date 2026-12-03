@@ -1,317 +1,110 @@
-// Study plan: the student picks what they're studying for; their AI sizes each assignment (once, from its files)
-// and sets the priorities; CampusPilot fits the work into the study time marked on My week and moves missed work.
-import { h, $, state, send, toast, plural, ai, visibleSnapshot, lecturesFor, courseColor, courseName, rerender, go, views } from "./core.js";
-import { handToAI } from "./aiflow.js";
+// Study plan: made by CampusPilot from what's actually due (nothing to pick, nothing can be left out). Each
+// assignment's time is estimated once from its real files (in the background, lib/curator.js › doSize); lectures from
+// your own pace; exam review from what the exam covers. CampusPilot fits it all into the study times you set, and when
+// it doesn't all fit, everything gets a fair, shorter share. Tap a time to change it. It re-fits itself when something
+// changes: a new assignment, a moved due date, new study times.
+import { h, state, send, toast, plural, visibleSnapshot, lecturesFor, courseColor, courseName, rerender } from "./core.js";
 import { icon } from "../lib/icons.js";
 import { ymd, addDays, emptyWeek, niceTime, toMin } from "../lib/schedule.js";
-import { sizesPrompt, parseSizes, prioritiesPrompt, parsePriorities, studySlots, planDays, planInfo, needsReplan, learnFirst, matchLecture } from "../lib/planner.js";
+import { studySlots, planDays, planInfo, learnFirst, fitFair } from "../lib/planner.js";
 import { allItems, itemLevel } from "../lib/checklist.js";
 import { examLectures } from "../lib/examplan.js";
 import { allSessions } from "../lib/quiz.js";
 
 const DAYMS = 864e5;
 const get = async (keys) => chrome.storage.local.get(keys);
-export const examKey = (e) => `${e.courseId}:${e.title}:${String(e.date).slice(0, 10)}`;
 const aRef = (courseId, id) => `a:${courseId}:${id}`;
-const getPlan = async () => (await get("plan")).plan || null;
-// The student's courses and term dates, so class times are kept out of study time.
 const courseCtx = () => {
   const courses = visibleSnapshot()?.courses || [];
   return { courses, terms: Object.fromEntries(courses.map((c) => [c.id, { start: c.term_start ? ymd(new Date(c.term_start)) : null, end: c.term_end ? ymd(new Date(c.term_end)) : null }])) };
 };
+const DEFAULT_MIN = { quiz: 30, assignment: 120 };
+const fmtMin = (m) => (m >= 60 ? `${Math.round(m / 6) / 10} h` : `${Math.round(m)} min`).replace(".0 h", " h");
 
-// ---------- what can go in a plan ----------
-async function candidates() {
-  const snap = visibleSnapshot();
-  const { checklists = {}, itemStats = {} } = await get(["checklists", "itemStats"]);
-  const exams = await send("ALL_EXAMS").catch(() => []);
-  const now = Date.now();
-  const out = [];
-  for (const c of snap?.courses || []) {
-    const lectures = await lecturesFor(c.id).catch(() => []);
-    const rule = (state.settings.masteryLevel || {})[c.id] || "solid";
-    out.push({
-      id: c.id, name: c.code || c.name,
-      exams: exams.filter((e) => e.courseId === c.id && Date.parse(e.date) < now + 42 * DAYMS),
-      assignments: (c.assignments || []).filter((a) => a.due_at && !a.submitted && !a.graded && !a.excused && Date.parse(a.due_at) > now - DAYMS && Date.parse(a.due_at) < now + 28 * DAYMS)
-        .sort((a, b) => a.due_at.localeCompare(b.due_at)),
-      lectures: lectures.filter((l) => l.is_lecture && ["File", "Page", "Notebook"].includes(l.type)).map((l) => {
-        const rec = checklists[l.key] && String(checklists[l.key].courseId) === String(c.id) ? checklists[l.key] : null;
-        const items = rec ? allItems(rec.cl) : [];
-        const left = rec ? items.filter((it) => !["learning", "mastered"].includes(itemLevel(itemStats[l.key]?.[it.id], rule))).length : null;
-        return { ...l, hasChecklist: !!rec, anyChecklist: !!checklists[l.key], total: items.length, left };
-      }),
-      allLectures: lectures,
-    });
-  }
-  return { courses: out, exams };
-}
-
-// ---------- the setup sheet ----------
-export async function openPlanSheet() {
-  const dlg = $("#sheet");
-  const close = () => dlg.close();
-  dlg.replaceChildren(h("div", { class: "sheet-in" }, h("div", { class: "sheet-head" }, h("div", { class: "grow" }, h("b", {}, "Study plan")), h("button", { class: "ghost", "aria-label": "Close", onclick: close }, icon("close", 18))),
-    h("div", { class: "muted", style: "padding:12px" }, "Gathering your courses…")));
-  if (!dlg.open) dlg.showModal();
-  const { courses, exams } = await candidates();
-  const prev = (await getPlan())?.selection;
-  const { week: wk } = await get("week");
-  let week = { ...emptyWeek(), ...(wk || {}) };
-  const sel = {
-    courses: new Set(prev?.courses || courses.map((c) => c.id)),
-    exams: new Set(prev?.exams || courses.flatMap((c) => c.exams.map(examKey))),
-    assignments: new Set(prev?.assignments || courses.flatMap((c) => c.assignments.filter((a) => Date.parse(a.due_at) < Date.now() + 21 * DAYMS).map((a) => aRef(c.id, a.id)))),
-    lectures: new Set(prev?.lectures || courses.flatMap((c) => c.lectures.filter((l) => l.hasChecklist && l.left > 0).map((l) => l.key))),
-  };
-  const firstExam = courses.flatMap((c) => c.exams).map((e) => String(e.date).slice(0, 10)).sort()[0];
-  const defTo = ymd(new Date(Math.min(Date.now() + 27 * DAYMS, Math.max(Date.now() + 13 * DAYMS, firstExam ? Date.parse(firstExam) : 0))));
-  const toInput = h("input", { type: "date", value: prev?.to && prev.to > ymd(new Date()) ? prev.to : defTo, min: ymd(addDays(new Date(), 1)), max: ymd(addDays(new Date(), 42)), "aria-label": "Plan until" });
-  const note = h("textarea", { rows: 2, placeholder: "Anything your AI should know? e.g. I'm weak at proofs; I want HW done a day early.", "aria-label": "A note for your AI" }, prev?.note || "");
-  const check = (set, key, label, sub, extra = {}) => h("label", { class: "plan-pick" }, h("input", { type: "checkbox", checked: set.has(key), onchange: (e) => { e.target.checked ? set.add(key) : set.delete(key); draw(); }, ...extra }),
-    h("span", { class: "grow" }, label, sub ? h("small", {}, sub) : null));
-  const fmtDue = (iso) => { const d = new Date(iso); return `${d.toLocaleDateString([], { weekday: "short" })} ${niceTime(`${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`)}`; };
-  const opened = new Set();
-  const avail = () => studySlots(week, ymd(new Date()), toInput.value, courseCtx()).reduce((a, s) => a + s.b - s.a, 0);
-  const availEl = h("div", { class: "note", style: "margin-top:6px" });
-  const showAvail = () => { const m = avail(); availEl.replaceChildren(m ? `Study time on My week until then: about ${Math.round(m / 6) / 10} hours.` : h("span", {}, h("b", {}, "No study time marked yet. "), "CampusPilot plans into the times you mark on My week. ", h("button", { class: "linkish", onclick: () => import("./weekai.js").then((m) => m.openWeek()) }, "Open My week"))); };
-  toInput.onchange = showAvail; showAvail();
-  // Study time marked on My week (in its own tab) counts here right away, without reopening the plan.
-  const onWeek = (ch, area) => {
-    if (area !== "local" || !ch.week) return;
-    if (!dlg.open || !availEl.isConnected) return chrome.storage.onChanged?.removeListener(onWeek);
-    week = { ...emptyWeek(), ...(ch.week.newValue || {}) }; showAvail();
-  };
-  chrome.storage.onChanged?.addListener(onWeek);
-  dlg.addEventListener("close", () => chrome.storage.onChanged?.removeListener(onWeek), { once: true });
-
-  const courseBox = (c) => {
-    const lecs = c.lectures;
-    const withCl = lecs.filter((l) => l.hasChecklist);
-    const without = lecs.filter((l) => !l.hasChecklist).slice().reverse();
-    const addSel = h("select", { "aria-label": `Add a lecture from ${c.name}`, onchange: (e) => { if (e.target.value) { sel.lectures.add(e.target.value); draw(); } } },
-      h("option", { value: "" }, "Add a lecture (its checklist is made first)…"), without.filter((l) => !sel.lectures.has(l.key)).map((l) => h("option", { value: l.key }, l.title)));
-    const body = h("div", { class: "plan-course-body" },
-      c.exams.length ? [h("div", { class: "field" }, "Exams"), c.exams.map((e) => check(sel.exams, examKey(e), e.title, ` · ${new Date(e.date).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}`))] : null,
-      c.assignments.length ? [h("div", { class: "field" }, "Assignments"), c.assignments.map((a) => check(sel.assignments, aRef(c.id, a.id), a.name, ` · ${fmtDue(a.due_at)}${a.kind === "quiz" ? " · quiz" : ""}`))] : h("div", { class: "hint" }, "Nothing due in the next four weeks."),
-      h("div", { class: "field" }, "Lectures to learn"),
-      withCl.map((l) => check(sel.lectures, l.key, l.title, l.left ? ` · ${l.left} of ${l.total} items left` : " · learned")),
-      without.filter((l) => sel.lectures.has(l.key) && !l.anyChecklist).map((l) => check(sel.lectures, l.key, l.title, " · checklist will be made first")),
-      without.length ? addSel : null);
-    // Each course is one line ("1 exam · 3 assignments · 1 lecture") that opens to the list.
-    const n = (arr, set, key) => arr.filter((x) => set.has(key(x))).length;
-    const ne = n(c.exams, sel.exams, examKey), na = n(c.assignments, sel.assignments, (a) => aRef(c.id, a.id)), nl = n(lecs, sel.lectures, (l) => l.key);
-    const sum = [ne ? plural(ne, "exam") : "", na ? plural(na, "assignment") : "", nl ? plural(nl, "lecture") : ""].filter(Boolean).join(" · ") || "nothing picked";
-    const fold = h("details", { class: "plan-course-fold", open: opened.has(c.id) }, h("summary", {}, sum), body);
-    fold.addEventListener("toggle", () => { fold.open ? opened.add(c.id) : opened.delete(c.id); });
-    return h("div", { class: "plan-course", style: `--c:${courseColor(c.id)}` },
-      h("label", { class: "plan-course-head" }, h("input", { type: "checkbox", checked: sel.courses.has(c.id), onchange: (e) => { e.target.checked ? sel.courses.add(c.id) : sel.courses.delete(c.id); draw(); } }), h("span", { class: "dot" }), h("b", {}, c.name)),
-      sel.courses.has(c.id) ? fold : null);
-  };
-  const list = h("div", {});
-  const draw = () => list.replaceChildren(...courses.map(courseBox));
-  draw();
-  const go_ = async (btn) => {
-    btn.disabled = true;
-    try {
-      const selection = { courses: [...sel.courses], exams: [...sel.exams], assignments: [...sel.assignments], lectures: [...sel.lectures], note: note.value.trim(), to: toInput.value };
-      if (!avail()) throw new Error("Mark some study time on My week first: the plan goes into those times.");
-      await makePlan(selection, courses);
-      close();
-    } catch (e) {
-      // Close the sheet so the message isn't hidden behind it; when it's about study time, offer My week.
-      close();
-      toast(e.message, { error: true, ms: 12000, action: /My week/.test(e.message) ? { label: "Open My week", run: () => import("./weekai.js").then((m) => m.openWeek()) } : null });
-    } finally { btn.disabled = false; }
-  };
-  dlg.replaceChildren(h("div", { class: "sheet-in" },
-    h("div", { class: "sheet-head" }, h("div", { class: "grow" }, h("b", {}, "Study plan"), h("div", { class: "meta desc" }, "Pick what you're studying for. Your AI sizes the work; CampusPilot fits it into your study time.")), h("button", { class: "ghost", "aria-label": "Close", onclick: close }, icon("close", 18))),
-    h("div", { class: "sheet-sec" }, h("div", { class: "row" }, h("span", { class: "grow" }, h("b", {}, "Plan until")), toInput), availEl),
-    h("div", { class: "sheet-sec" }, list),
-    h("div", { class: "sheet-sec" }, h("div", { class: "field" }, "A note for your AI (optional)"), note),
-    h("div", { class: "sheet-sec" }, h("button", { class: "btn block", onclick: (e) => go_(e.currentTarget) }, "Make my plan"),
-      h("div", { class: "hint desc", style: "margin-top:6px" }, `This adds a few requests to your list for ${ai().url ? ai().name : "your AI"}: a checklist for any new lecture you picked, one look at the assignments not sized yet (their files go along), then the plan itself. ${ai().direct ? "They run one after another, right here." : "You press Send for each."}`))));
-}
-
-// Queues what the plan needs (checklists, assignment sizes, then the plan) and starts the list.
-async function makePlan(selection, courses) {
-  const Q = await import("./queue.js");
-  const { planSizes = {} } = await get("planSizes");
-  const snap = visibleSnapshot();
-  await chrome.storage.local.set({ planSelection: selection });
-  let n = 0;
-  for (const c of courses.filter((x) => selection.courses.includes(x.id))) {
-    for (const l of c.lectures.filter((x) => selection.lectures.includes(x.key) && !x.anyChecklist))
-      if (await Q.addJob({ kind: "checklist", courseId: c.id, course: c.name, lecture: l }, { quiet: true })) n++;
-  }
-  // assignments not sized yet, or changed since (new due date): four per request
-  const need = selection.assignments.filter((ref) => {
-    const [, cid, id] = ref.split(":");
-    const a = snap?.courses.find((x) => String(x.id) === cid)?.assignments.find((x) => String(x.id) === id);
-    return a && (!planSizes[ref] || planSizes[ref].due !== a.due_at);
-  });
-  for (let i = 0; i < need.length; i += 4) if (await Q.addJob({ kind: "sizes", refs: need.slice(i, i + 4) }, { quiet: true })) n++;
-  await Q.removeJob("priorities::");
-  await Q.addJob({ kind: "priorities" }, { quiet: true });
-  n++;
-  toast(ai().direct ? `${plural(n, "request")} for Gemini, running now. Your plan appears on Home.` : `${plural(n, "request")} for ${ai().url ? ai().name : "your AI"}. Press Send for each; your plan appears on Home.`, { ms: 8000 });
-  await Q.startQueue();
-}
-
-// Plan requests go to the plan's own chat when it still exists (the AI keeps the earlier context there).
-async function toPlanChat(text, opts) {
-  const { planChat } = await get("planChat");
-  if (planChat?.url && planChat.provider === ai().id) return handToAI(text, { ...opts, chat: { url: planChat.url, keepFiles: true, fallback: async () => ({ text, files: opts.files || [] }) } });
-  return handToAI(text, opts);
-}
-
-// ---------- request 1: how big is each assignment ----------
-export async function requestSizes(refs) {
-  const snap = visibleSnapshot();
-  const items = refs.map((ref) => {
-    const [, cid, id] = ref.split(":");
-    const c = snap?.courses.find((x) => String(x.id) === cid);
-    const a = c?.assignments.find((x) => String(x.id) === id);
-    return a ? { ref, courseId: c.id, id: a.id, name: a.name, course: c.code || c.name, due: new Date(a.due_at).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }), due_at: a.due_at, points: a.points, kind: a.kind, details: a.details } : null;
-  }).filter(Boolean);
-  if (!items.length) throw new Error("Those assignments aren't open anymore.");
-  const mats = await send("ASSIGNMENT_MATERIALS", { items: items.filter((a) => a.kind !== "quiz").map((a) => ({ courseId: a.courseId, id: a.id })) }).catch(() => ({}));
-  const files = [];
-  // Homework notebooks on the course's JupyterHub: their questions and data descriptions (never your answers).
-  const hw = {};
-  for (const cid of new Set(items.map((a) => a.courseId)))
-    Object.assign(hw, await send("JUPYTER_HOMEWORK", { courseId: cid, assignments: items.filter((a) => a.courseId === cid).map((a) => ({ id: a.id, name: a.name })) }).catch(() => ({})));
-  for (const a of items) {
-    a.files = (mats[`${a.courseId}:${a.id}`]?.files || []).map((f) => {
-      const pdf = f.url && /pdf|image/.test(f.type || "") && (f.size || 0) < 15e6 && files.length < 5;
-      if (pdf) files.push({ name: f.name, url: f.url });
-      return { name: f.name, text: pdf ? "" : f.text, attached: pdf, note: f.note || f.skipped };
-    });
-    if (hw[a.id]) a.files.push({ name: `${hw[a.id].name} (JupyterHub: questions and data only)`, text: hw[a.id].text });
-  }
-  // Lectures get short codes (L1, L2…) so the AI can say exactly which ones an assignment needs.
-  const lectures = [];
-  for (const cid of new Set(items.map((a) => a.courseId))) for (const l of (await lecturesFor(cid).catch(() => [])).filter((x) => x.is_lecture)) lectures.push({ code: `L${lectures.length + 1}`, title: `${l.title}${items.some((a) => a.courseId !== cid) ? ` (${courseName(cid)})` : ""}`, key: l.key });
-  const shown = lectures.slice(0, 80);
-  await toPlanChat(sizesPrompt({ items, lectures: shown }), { expect: "sizes", title: `Sizing ${plural(items.length, "assignment")}`, files,
-    meta: { refs, dues: Object.fromEntries(items.map((a) => [a.ref, a.due_at])), lectureCodes: Object.fromEntries(shown.map((l) => [l.code, l.key])) } });
-}
-export async function importSizes(text, meta) {
-  const found = parseSizes(text);
-  const { planSizes = {} } = await get("planSizes");
-  const codes = meta?.lectureCodes || {};
-  for (const [ref, s] of Object.entries(found)) {
-    // "L3" → that lecture exactly (older replies named lectures by title; those are matched by title later)
-    const needKeys = [...new Set(s.needs.map((n) => codes[(String(n).match(/\bL\d+\b/i) || [""])[0].toUpperCase()]).filter(Boolean))];
-    planSizes[ref] = { ...s, needKeys, at: Date.now(), due: meta?.dues?.[ref] || null };
-  }
-  await chrome.storage.local.set({ planSizes });
-  toast(`Estimates saved for ${plural(Object.keys(found).length, "assignment")}.`);
-}
-
-// ---------- request 2: the plan ----------
 async function paceSeconds() {
   const all = await allSessions().catch(() => []);
   const times = all.slice(-40).flatMap((s) => (s.perQuestion || []).map((x) => x.ms)).filter((ms) => ms > 3e3 && ms < 6e5);
   return times.length >= 8 ? times.reduce((a, b) => a + b, 0) / times.length / 1000 : 60;
 }
-export async function requestPriorities() {
-  const { planSelection: selection, planSizes = {}, checklists = {}, itemStats = {}, ledger = {}, week: wk } = await get(["planSelection", "planSizes", "checklists", "itemStats", "ledger", "week"]);
-  if (!selection) throw new Error("Pick what you're studying for first (Home › Study plan).");
-  const week = { ...emptyWeek(), ...(wk || {}) };
-  const today = ymd(new Date()), to = selection.to && selection.to > today ? selection.to : ymd(addDays(new Date(), 14));
-  const nowMin = new Date().getHours() * 60 + new Date().getMinutes();
-  const slots = studySlots(week, today, to, { nowMin, ...courseCtx() });
-  const byDay = {};
-  for (const s of slots) byDay[s.date] = (byDay[s.date] || 0) + s.b - s.a;
-  const days = Object.entries(byDay).map(([date, minutes]) => ({ date, minutes }));
-  if (!days.length) throw new Error("No study time left before the plan ends. Mark some on My week.");
-  const pace = await paceSeconds();
+
+/**
+ * The plan, built from what's due right now: { plan, short (minutes missing), waiting (assignments still being
+ * estimated) }. Saved (so the Study schedule, Canvas's calendar and Google Calendar show the same thing) when it changed.
+ */
+export async function buildPlan({ force = false } = {}) {
+  const st = await get(["plan", "planSizes", "planEdits", "checklists", "itemStats", "week"]);
+  const week = { ...emptyWeek(), ...(st.week || {}) };
+  const sizes = st.planSizes || {}, edits = st.planEdits || {}, checklists = st.checklists || {}, itemStats = st.itemStats || {};
   const snap = visibleSnapshot();
+  const today = ymd(new Date());
   const exams = await send("ALL_EXAMS").catch(() => []);
-  const refs = [], left0 = {};
-  const courses = [];
-  const needs = {}, dues = {}, extra = [];
+  // until two weeks from now, or the next exam if that's later (four weeks at most)
+  const nextExam = exams.map((e) => String(e.date).slice(0, 10)).filter((d) => d >= today).sort()[0];
+  const to = ymd(new Date(Math.min(Date.now() + 27 * DAYMS, Math.max(Date.now() + 13 * DAYMS, nextExam ? Date.parse(`${nextExam}T12:00:00`) : 0))));
+  const pace = await paceSeconds();
+  const tasks = [], dues = {}, needs = {}, extra = [], refs = [];
+  let order = 0;
   for (const c of snap?.courses || []) {
-    if (!selection.courses.includes(c.id)) continue;
-    const lectures = await lecturesFor(c.id).catch(() => []);
     const rule = (state.settings.masteryLevel || {})[c.id] || "solid";
-    const rows = (ledger[c.id]?.state?.mode === "percent" ? ledger[c.id].state.rows : []).filter((r) => Number(r.w) > 0).map((r) => ({ name: r.name, w: Number(r.w) }));
-    const cExams = exams.filter((e) => e.courseId === c.id && selection.exams.includes(examKey(e))).map((e) => ({
-      title: e.title, date: String(e.date).slice(0, 10), covers: examLectures(e, exams.filter((x) => x.courseId === c.id), lectures).map((l) => l.title).slice(0, 12),
-    }));
-    const assignments = (c.assignments || []).filter((a) => selection.assignments.includes(aRef(c.id, a.id)) && !a.submitted).map((a) => {
-      const ref = aRef(c.id, a.id); refs.push(ref);
-      return { ref, name: a.name, due: new Date(a.due_at).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }), points: a.points, size: planSizes[ref] || null };
-    });
-    // Learn first: the lectures each assignment needs join the plan (even ones not picked), ahead of its work.
-    const lecList = lectures.filter((l) => l.is_lecture !== false && ["File", "Page", "Notebook"].includes(l.type));
-    const wanted = new Set(selection.lectures);
-    for (const a of assignments) {
-      const full = (c.assignments || []).find((x) => aRef(c.id, x.id) === a.ref);
-      dues[a.ref] = full?.due_at || null;
-      const exact = (a.size?.needKeys || []).map((k) => lecList.find((l) => l.key === k)).filter(Boolean);
-      for (const need of exact.length ? exact : a.size?.needs || []) {
-        const l = typeof need === "object" ? need : matchLecture(need, lecList);
+    const lectures = await lecturesFor(c.id).catch(() => []);
+    const leftOf = (key) => { const rec = checklists[key]; return rec ? allItems(rec.cl).filter((it) => !["learning", "mastered"].includes(itemLevel(itemStats[key]?.[it.id], rule))).length : null; };
+    // every assignment due in the window that isn't turned in
+    for (const a of c.assignments || []) {
+      if (!a.due_at || a.submitted || a.graded || a.excused || a.blocked) continue;
+      const t = Date.parse(a.due_at);
+      if (t < Date.now() - DAYMS || ymd(new Date(t)) > to) continue;
+      const ref = aRef(c.id, a.id);
+      refs.push(ref); dues[ref] = a.due_at;
+      const size = sizes[ref]?.due === a.due_at ? sizes[ref] : null;
+      const base = edits[ref] ?? (size ? Math.round(size.hours * 60) : a.kind === "quiz" || a.is_quiz ? DEFAULT_MIN.quiz : DEFAULT_MIN.assignment);
+      tasks.push({ id: `a${order}`, ref, title: a.name, minutes: base, full: base, earliest: null, latest: null, priority: 1, order: order++, estimating: !size && edits[ref] == null });
+      // learn first: the lectures it needs, when they're not learned yet
+      for (const key of size?.needKeys || []) {
+        const l = lectures.find((x) => x.key === key);
         if (!l) continue;
-        (needs[a.ref] ||= []).push(`lec:${l.key}`);
-        const rec = checklists[l.key];
-        if (rec && String(rec.courseId) === String(c.id)) wanted.add(l.key);
-        else if (!extra.some((x) => x.ref === `lec:${l.key}`)) { extra.push({ ref: `lec:${l.key}`, title: `Learn ${l.title}`, minutes: 45, for: a.name }); refs.push(`lec:${l.key}`); }
+        const left = leftOf(key);
+        if (left === 0) continue;
+        const lref = `lec:${key}`;
+        (needs[ref] ||= []).push(lref);
+        const mins = edits[lref] ?? (left ? Math.round((left * pace * 1.6) / 60) + 5 : 45);
+        if (!extra.some((x) => x.ref === lref)) extra.push({ ref: lref, title: `Learn ${l.title}`, minutes: mins, for: a.name });
       }
     }
-    const lecs = [];
-    for (const key of wanted) {
-      const rec = checklists[key];
-      if (!rec || String(rec.courseId) !== String(c.id)) continue;
-      const items = allItems(rec.cl);
-      const left = items.filter((it) => !["learning", "mastered"].includes(itemLevel(itemStats[key]?.[it.id], rule)));
-      if (!left.length) continue;
-      const ref = `lec:${key}`; refs.push(ref); left0[ref] = left.length;
-      const partsLeft = rec.parts.filter((p) => p.items.some((id) => left.some((it) => it.id === id))).map((p) => p.n);
-      lecs.push({ ref, title: rec.lecture.title, left: left.length, total: items.length, partsLeft: partsLeft.length ? `parts ${partsLeft.join(", ")} of ${rec.parts.length}` : "",
-        minutes: Math.round((left.length * pace * 1.6) / 60) + 5, sections: rec.cl.sections.map((s) => s.title).slice(0, 12) });
-      const forA = assignments.find((a) => (needs[a.ref] || []).includes(ref));
-      if (forA) extra.push({ ref, title: `Learn ${rec.lecture.title}`, minutes: lecs[lecs.length - 1].minutes, for: forA.name });
+    // exam review: what the exam covers that isn't locked in yet, done by the day before (none on the exam day itself)
+    for (const e of exams.filter((x) => x.courseId === c.id && String(x.date).slice(0, 10) > today && String(x.date).slice(0, 10) <= to)) {
+      const covered = examLectures(e, exams.filter((x) => x.courseId === c.id), lectures);
+      const open = covered.filter((l) => leftOf(l.key) !== 0).length;
+      const ref = `review:${c.id}`;
+      const mins = edits[`${ref}:${e.title}`] ?? Math.min(180, Math.max(45, open * 15));
+      const day = String(e.date).slice(0, 10);
+      tasks.push({ id: `r${order}`, ref, editKey: `${ref}:${e.title}`, title: `${e.title}: practice exam`, minutes: mins, full: mins, earliest: null, latest: ymd(addDays(new Date(`${day}T12:00:00`), -1)), priority: 1, order: order++ });
     }
-    // weak spots: items answered wrong most often
-    const weak = [];
-    for (const [key, stats] of Object.entries(itemStats)) {
-      const rec = checklists[key];
-      if (!rec || String(rec.courseId) !== String(c.id)) continue;
-      const byId = new Map(allItems(rec.cl).map((it) => [it.id, it.text]));
-      for (const [id, hist] of Object.entries(stats)) { const miss = hist.filter((x) => !x.ok).length; if (miss >= 2 && byId.has(id)) weak.push([miss, byId.get(id).slice(0, 90)]); }
-    }
-    courses.push({ id: c.id, name: c.code || c.name, weights: rows, exams: cExams, assignments, lectures: lecs, weak: weak.sort((a, b) => b[0] - a[0]).slice(0, 4).map((w) => w[1]) });
   }
-  const text = prioritiesPrompt({ today, to, days, paceSec: pace, note: selection.note, courses });
-  await toPlanChat(text, { expect: "priorities", title: "Study plan", meta: { refs, left0, from: today, to, selection, needs, dues, extra } });
-}
-export async function importPriorities(text, meta) {
-  const parsed = parsePriorities(text, { refs: meta.refs || [] });
-  const { advice } = parsed;
-  const { week: wk } = await get("week");
-  const today = ymd(new Date());
-  const tasks = learnFirst(parsed.tasks, { needs: meta.needs || {}, dues: meta.dues || {}, extra: meta.extra || [], today,
-    slots: studySlots({ ...emptyWeek(), ...(wk || {}) }, today, meta.to, courseCtx()) });
-  const plan = { selection: meta.selection, tasks, advice, at: Date.now(), from: meta.from, to: meta.to, left0: meta.left0 || {} };
-  await chrome.storage.local.set({ plan, planDone: {}, planDay: null });
-  toast(`Your plan is ready: ${plural(tasks.length, "task")}, fitted into your study time. See Home.`, { ms: 8000 });
-  go("today");
+  const slots = studySlots(week, today, to, courseCtx());
+  let all = learnFirst(tasks, { needs, dues, extra, today, slots });
+  for (const t of all) { t.full ??= t.minutes; t.remaining = t.minutes; }
+  // doesn't all fit: everything gets a fair, shorter share (never dropped)
+  const fair = fitFair(all, slots, { today });
+  all = fair.tasks.map((t) => ({ ...t, minutes: t.remaining }));
+  const sig = JSON.stringify([to, all.map((t) => [t.ref, t.minutes, t.latest, t.earliest, t.hardLatest || null]), week.at || 0]);
+  const prev = st.plan;
+  const plan = { tasks: all, at: prev?.sig === sig && !force ? prev.at : Date.now(), from: today, to, sig, left0: prev?.sig === sig ? prev.left0 || {} : {}, auto: true };
+  if (!prev || prev.sig !== sig || force) await chrome.storage.local.set({ plan, ...(prev?.sig !== sig || force ? { planDay: null } : {}) });
+  // anything not estimated yet (or whose due date moved) is estimated in the background
+  const waiting = all.filter((t) => t.estimating).map((t) => t.ref);
+  if (waiting.length) send("PLAN_SIZES", { refs: waiting }).catch(() => {});
+  return { plan, short: fair.short, waiting, hasTime: slots.length > 0, week };
 }
 
-// ---------- Today ----------
-async function computeDays() {
-  const st = await get(["plan", "planDone", "planDay", "week", "checklists", "itemStats", "snapshot"]);
-  if (!st.plan) return null;
-  const week = { ...emptyWeek(), ...(st.week || {}) };
+async function computeDays(built) {
+  const st = await get(["planDone", "planDay", "checklists", "itemStats", "snapshot"]);
   const info = planInfo({ snapshot: st.snapshot, checklists: st.checklists, itemStats: st.itemStats, masteryLevel: state.settings.masteryLevel || {} });
   const today = ymd(new Date());
   const nowMin = new Date().getHours() * 60 + new Date().getMinutes();
-  const days = planDays(st.plan, week, { today, done: st.planDone || {}, info, day: st.planDay, nowMin, ...courseCtx() });
-  if (!st.planDay || st.planDay.date !== today || st.planDay.at < st.plan.at || st.planDay.at < (week.at || 0))
+  const days = planDays(built.plan, built.week, { today, done: st.planDone || {}, info, day: st.planDay, nowMin, ...courseCtx() });
+  if (!st.planDay || st.planDay.date !== today || st.planDay.at < built.plan.at || st.planDay.at < (built.week.at || 0))
     await chrome.storage.local.set({ planDay: { date: today, at: Date.now(), chunks: days.today } });
-  return { plan: st.plan, days, done: st.planDone || {} };
+  return days;
 }
 
 export async function startTask(ref) {
@@ -329,11 +122,7 @@ export async function startTask(ref) {
     if (l) return openSheet(lectureScope(courseId, l));
     return toast("CampusPilot can't find this lecture right now.");
   }
-  if (kind === "review") {
-    // exam review: a course quiz on the lectures in the plan for this course
-    const sel = (await getPlan())?.selection?.lectures || [];
-    return (await import("./coursequiz.js")).openCourseQuiz(Number(a), { preselect: sel.filter((k) => k.startsWith(`${a}:`)).length ? sel.filter((k) => k.startsWith(`${a}:`)) : null });
-  }
+  if (kind === "review") return (await import("./practiceexam.js")).openPracticeExam(Number(a));
 }
 
 async function toggleDone(chunk) {
@@ -344,87 +133,82 @@ async function toggleDone(chunk) {
   c.done = !c.done;
   planDone[c.ref] = Math.max(0, (planDone[c.ref] || 0) + (c.done ? c.minutes : -c.minutes));
   await chrome.storage.local.set({ planDay, planDone });
-  // keep a record of study time (used for pace)
   rerender();
 }
 
-// Today: classes from My week and the plan's study sittings, in one list in time order.
-export async function planCard({ schedule = { has: false, rows: [] } } = {}) {
-  const r = await computeDays();
+// Tap a time to change it: the whole task's time, remembered; the plan re-fits right away.
+function timeChip(task, minutes) {
+  const btn = h("button", { class: "time-chip", title: "Change how long this takes", "aria-label": `${task.title}: ${fmtMin(minutes)}. Change how long it takes` }, task?.estimating ? "…" : fmtMin(minutes));
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    const input = h("input", { type: "number", min: 10, max: 2400, step: 5, value: Math.round(task.full || task.minutes), "aria-label": "Minutes", class: "time-edit" });
+    const save = async () => {
+      const v = Math.round(Number(input.value));
+      if (!(v >= 10 && v <= 2400)) return rerender();
+      const { planEdits = {} } = await get("planEdits");
+      planEdits[task.editKey || task.ref] = v;
+      await chrome.storage.local.set({ planEdits });
+      rerender();
+    };
+    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") save(); if (ev.key === "Escape") rerender(); });
+    input.addEventListener("blur", save);
+    btn.replaceWith(h("span", { class: "time-edit-wrap" }, input, h("small", {}, "min")));
+    setTimeout(() => { input.focus(); input.select(); }, 0);
+  };
+  return btn;
+}
+
+/** Inside Study now on Home: today's classes and sittings, or the one step that gets a plan going. */
+export async function planBlock({ schedule = { has: false, rows: [] } } = {}) {
   const openWeek = () => import("./weekai.js").then((m) => m.openWeek());
-  if (!r) return h("div", { class: "card plan-card" },
-    h("div", { class: "row" }, h("h3", { class: "grow", style: "margin:0" }, "Today"),
-      h("button", { class: "btn small soft", onclick: openWeek }, schedule.has ? "My week" : "Set up My week")),
-    schedule.rows.length ? h("div", { class: "sched", style: "margin-top:8px" }, schedule.rows.map((x) => x.node))
-      : h("div", { class: "muted", style: "margin:6px 0" }, schedule.has ? "No classes or study time today." : "Add your class times and the times you're free to study on My week."),
-    h("p", { class: "muted desc", style: "margin:8px 0" }, "A study plan picks what to work on in each study time: your AI sizes the work from the real files, and anything you miss moves to your next study time."),
-    h("div", { class: "actions" }, h("button", { class: "btn small", onclick: () => openPlanSheet() }, "Make a study plan")));
-  const { plan, days } = r;
+  const built = await buildPlan();
+  if (!built.hasTime) return h("button", { class: "plan-setup", onclick: openWeek },
+    icon("calendar", 18), h("span", { class: "grow" }, h("b", {}, "Set your study times"), h("small", {}, "and get a daily plan")), icon("chevron", 16));
+  const days = await computeDays(built);
   const nowMin = new Date().getHours() * 60 + new Date().getMinutes();
-  const refsNow = (visibleSnapshot()?.courses || []).filter((c) => plan.selection?.courses?.includes(c.id))
-    .flatMap((c) => (c.assignments || []).filter((a) => a.due_at && !a.submitted && Date.parse(a.due_at) > Date.now() && Date.parse(a.due_at) < Date.now() + 14 * DAYMS).map((a) => aRef(c.id, a.id)));
-  const why = needsReplan(plan, { refsNow });
+  const byId = new Map(built.plan.tasks.map((t) => [t.id, t]));
   const courseOf = (ref) => Number(ref.split(":")[1]);
+  const chipShown = new Set(); // a task's time chip on its first sitting of the day only
   const row = (c) => {
     const past = toMin(c.end) <= nowMin && !c.done, now = toMin(c.start) <= nowMin && nowMin < toMin(c.end);
-    return h("div", { class: `plan-row${c.done ? " done" : ""}${now ? " now" : ""}${past ? " missed" : ""}`, style: `--c:${c.ref.startsWith("review:") || c.ref.startsWith("a:") || c.ref.startsWith("lec:") ? courseColor(courseOf(c.ref)) : "var(--muted)"}` },
-      h("input", { type: "checkbox", checked: !!c.done, "aria-label": `Done: ${c.title}`, title: "Mark done", onchange: () => toggleDone(c) }),
-      h("span", { class: "sched-time" }, `${niceTime(c.start)}–${niceTime(c.end)}`),
+    const task = byId.get(c.taskId) || { ref: c.ref, title: c.title, minutes: c.minutes };
+    return h("div", { class: `plan-row${c.done ? " done" : ""}${now ? " now" : ""}${past ? " missed" : ""}`, style: `--c:${courseColor(courseOf(c.ref))}` },
+      h("input", { type: "checkbox", checked: !!c.done, "aria-label": `Done: ${c.title}`, title: "Done", onchange: () => toggleDone(c) }),
+      h("span", { class: "sched-time", title: `${niceTime(c.start)}–${niceTime(c.end)}` }, niceTime(c.start)),
       h("span", { class: "sched-bar" }),
       h("span", { class: "grow" }, h("b", {}, c.title), h("small", {}, ` · ${courseName(courseOf(c.ref))}`)),
+      chipShown.has(c.taskId) ? null : (chipShown.add(c.taskId), timeChip(task, task.full ?? task.minutes)),
       c.done ? null : h("button", { class: "btn tiny soft", onclick: () => startTask(c.ref).catch((e) => toast(e.message, { error: true })) }, "Start"));
   };
-  const short = days.short.filter((s) => s.priority <= 2);
-  const Q = await import("./queue.js");
-  // Plan sittings already sit inside study time, so the "Study time" rows themselves aren't repeated.
   const merged = [...days.today.map((c) => ({ start: c.start, node: row(c) })), ...schedule.rows.filter((x) => x.type !== "study")]
     .sort((a, b) => toMin(a.start) - toMin(b.start)).map((x) => x.node);
-  return h("div", { class: "card plan-card" },
-    h("div", { class: "row" }, h("h3", { class: "grow", style: "margin:0" }, "Today"),
-      h("button", { class: "btn small soft", onclick: () => openPlanSheet() }, "Change plan")),
-    plan.advice ? h("div", { class: "meta", style: "margin:4px 0 6px" }, plan.advice) : null,
-    merged.length ? h("div", { class: "sched" }, merged) : h("div", { class: "muted", style: "margin:6px 0" }, "Nothing planned today."),
-    days.today.some((c) => toMin(c.end) <= nowMin && !c.done) ? h("div", { class: "hint" }, "Didn't get to something? Leave it unchecked: it moves to your next study time.") : null,
-    days.later.length ? h("details", { class: "topic-more" }, h("summary", {}, `Coming up: ${plural(days.later.length, "sitting")} until ${new Date(`${plan.to}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" })}`),
-      days.later.slice(0, 12).map((c) => h("div", { class: "plan-later" }, h("span", { class: "sched-time" }, `${new Date(`${c.date}T12:00:00`).toLocaleDateString([], { weekday: "short" })} ${niceTime(c.start)}`), h("span", { class: "grow" }, c.title)))) : null,
-    short.length ? h("div", { class: "note warn" }, `Doesn't fit in your study time: ${short.slice(0, 3).map((s) => `${s.title} (${Math.round(s.minutes / 6) / 10} h${s.latest ? ` by ${new Date(`${s.latest}T12:00:00`).toLocaleDateString([], { weekday: "short" })}` : ""})`).join(", ")}. Add study time on My week, or replan.`) : null,
-    why ? h("div", { class: "note" }, `${why} `, h("button", { class: "linkish", onclick: () => replan() }, "Update my plan")) : null,
-    h("div", { class: "actions" },
-      h("button", { class: "btn small soft", onclick: openWeek }, "My week"),
-      h("button", { class: "btn small soft", onclick: () => replan() }, "Replan")));
+  const nextSlot = days.later[0];
+  const tight = built.short >= 30;
+  return h("div", { class: "plan-block" },
+    merged.length ? h("div", { class: "sched" }, merged)
+      : h("div", { class: "muted plan-next" }, nextSlot ? `Next study time: ${new Date(`${nextSlot.date}T12:00:00`).toLocaleDateString([], { weekday: "long" })} ${niceTime(nextSlot.start)}` : "Nothing planned today."),
+    tight ? h("div", { class: "note plan-tight" }, `You'd need about ${fmtMin(built.short)} more to cover everything properly.`,
+      h("div", { class: "actions" },
+        h("button", { class: "btn small", onclick: openWeek }, "Add study time"),
+        h("button", { class: "btn small soft", onclick: () => redoPlan() }, "Redo plan"))) : null,
+    h("div", { class: "plan-foot" },
+      days.later.length ? h("details", { class: "topic-more" }, h("summary", {}, `Coming up: ${plural(days.later.length, "sitting")}`),
+        days.later.slice(0, 12).map((c) => h("div", { class: "plan-later" }, h("span", { class: "sched-time" }, `${new Date(`${c.date}T12:00:00`).toLocaleDateString([], { weekday: "short" })} ${niceTime(c.start)}`), h("span", { class: "grow" }, c.title)))) : h("span", { class: "grow" }),
+      tight ? null : h("button", { class: "linkish", onclick: () => redoPlan() }, "Redo plan"),
+      h("button", { class: "linkish", onclick: openWeek }, "Study times")));
 }
 
-/** A fresh look from the AI (weekly, or when something new came up): new assignments get sized, then the plan. */
-export async function replan({ quiet = false } = {}) {
-  const Q = await import("./queue.js");
-  const { planSelection, planSizes = {} } = await get(["planSelection", "planSizes"]);
-  if (!planSelection) return openPlanSheet();
-  const snap = visibleSnapshot();
-  const fresh = [];
-  for (const c of snap?.courses || []) {
-    if (!planSelection.courses.includes(c.id)) continue;
-    for (const a of c.assignments || []) {
-      if (!a.due_at || a.submitted || Date.parse(a.due_at) < Date.now() || Date.parse(a.due_at) > Date.now() + 21 * DAYMS) continue;
-      const ref = aRef(c.id, a.id);
-      if (!planSelection.assignments.includes(ref)) planSelection.assignments.push(ref);
-      if (!planSizes[ref] || planSizes[ref].due !== a.due_at) fresh.push(ref);
-    }
-  }
-  const today = ymd(new Date());
-  if (!planSelection.to || planSelection.to <= today) planSelection.to = ymd(addDays(new Date(), 14));
-  await chrome.storage.local.set({ planSelection });
-  for (let i = 0; i < fresh.length; i += 4) await Q.addJob({ kind: "sizes", refs: fresh.slice(i, i + 4) }, { quiet: true });
-  await Q.addJob({ kind: "priorities" }, { quiet: true });
-  if (!quiet) { toast(`Your plan update is in your list for ${ai().url ? ai().name : "your AI"}.`, { ms: 6000 }); if (!state.pending) Q.startQueue(); }
+/** Redo plan: fresh estimates for anything not estimated or changed, and a fresh fit. */
+export async function redoPlan() {
+  await chrome.storage.local.set({ planDay: null });
+  const built = await buildPlan({ force: true });
+  toast(built.waiting.length ? `Plan redone. ${plural(built.waiting.length, "assignment")} still being estimated; the plan updates by itself.` : "Plan redone.", { ms: 5000 });
+  rerender();
 }
 
-/** On panel start: if the plan is due for a fresh look, put it in the AI list (once). */
-export async function checkPlan() {
-  const { plan, planChecked = 0 } = await get(["plan", "planChecked"]);
-  if (!plan || Date.now() - planChecked < 6 * 3600e3) return;
-  await chrome.storage.local.set({ planChecked: Date.now() });
-  const refsNow = (visibleSnapshot()?.courses || []).filter((c) => plan.selection?.courses?.includes(c.id))
-    .flatMap((c) => (c.assignments || []).filter((a) => a.due_at && !a.submitted && Date.parse(a.due_at) > Date.now() && Date.parse(a.due_at) < Date.now() + 14 * DAYMS).map((a) => aRef(c.id, a.id)));
-  const why = needsReplan(plan, { refsNow });
-  if (why) { await replan({ quiet: true }); toast(`${why} A plan update is in your list for ${ai().url ? ai().name : "your AI"}.`, { ms: 7000 }); }
-}
+/** On panel start: keep the plan in step (it re-fits itself). */
+export async function checkPlan() { await buildPlan().catch(() => {}); }
+export const openPlanSheet = () => redoPlan();
+// Older replies (no longer requested from the panel): kept so nothing breaks.
+export async function importSizes() {}
+export async function importPriorities() {}

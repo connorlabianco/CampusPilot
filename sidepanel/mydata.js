@@ -85,7 +85,7 @@ ${open.length ? open.slice(0, 25).map((a) => `  - ${clean(a.name)}: due ${when(a
 
   // My week
   const wk = st.week || {};
-  out.push("## My week");
+  out.push("## Study schedule");
   const classRows = [];
   for (const c of courses) {
     const rec = wk.classes?.[c.id];
@@ -105,11 +105,11 @@ ${open.length ? open.slice(0, 25).map((a) => `  - ${clean(a.name)}: due ${when(a
   // Study plan
   if (st.plan?.tasks?.length) {
     const done = st.planDone || {};
-    out.push(`## Study plan\nMade ${day(st.plan.at)}${st.plan.advice ? `. Advice from my AI: ${clean(st.plan.advice)}` : ""}`);
+    out.push(`## Study plan\nMade ${day(st.plan.at)}`);
     out.push(table(["Task", "Planned minutes", "Minutes done", "Start after", "Finish by"], st.plan.tasks.map((t) => [t.title, t.minutes, done[t.ref] || 0, t.earliest || "", t.latest || ""])));
     if (st.planDay?.chunks?.length) out.push(`### Today (${st.planDay.date})\n${st.planDay.chunks.map((c) => `- [${c.done ? "x" : " "}] ${hhmm(c.start)}–${hhmm(c.end)} ${clean(c.title)}`).join("\n")}`);
     const sizes = Object.entries(st.planSizes || {});
-    if (sizes.length) out.push(`### How long assignments take (my AI's estimates)\n${sizes.map(([, v]) => `- ${v.hours} h${v.hard ? `; hardest part: ${clean(v.hard)}` : ""}${(v.parts || []).length ? `\n  - ${v.parts.map(clean).join("\n  - ")}` : ""}`).join("\n")}`);
+    if (sizes.length) out.push(`### How long assignments take (estimated)\n${sizes.map(([, v]) => `- ${v.hours} h${v.hard ? `; hardest part: ${clean(v.hard)}` : ""}${(v.parts || []).length ? `\n  - ${v.parts.map(clean).join("\n  - ")}` : ""}`).join("\n")}`);
   }
   return out.join("\n\n") + "\n";
 }

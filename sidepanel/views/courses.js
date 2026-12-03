@@ -6,12 +6,12 @@ import { bank, openSheet, lectureScope, moduleScope, courseScope, scopeStats, at
 import { openWork, exportPack, projectModuleMd, PROJECT_HOWTO, PROJECT_INSTRUCTIONS } from "../../lib/packs.js";
 import { ledgerFromCanvas } from "../../lib/grades.js";
 import { weightsPrompt, mistakesPrompt } from "../../lib/ai.js";
-import { groupByTopFolder, filesInGroups, NOTEBOOKISH, normalizeHubUrl, hubForCourse, knownHubs, notebookDirs } from "../../lib/jupyter.js";
+import { groupByTopFolder, filesInGroups, normalizeHubUrl, hubForCourse, knownHubs } from "../../lib/jupyter.js";
 import { isDue, allQuizzes, quizzesFor } from "../../lib/quiz.js";
 import { icon } from "../../lib/icons.js";
 import { lectureMastery } from "../../lib/checklist.js";
 import { connOn, connPick } from "../../lib/conn.js";
-import { KINDS, VIEW_KINDS, shownSet, lectureKind, lectureTier, moduleKey, unsureKind } from "../../lib/lecturekind.js";
+import { KINDS, VIEW_KINDS, shownSet, lectureKind, lectureTier, moduleKey, unsureKind, studyable, fileFormat, STUDY_TYPES } from "../../lib/lecturekind.js";
 
 // Three tabs. (The old Overview repeated Today: what's due, announcements, recent grades. Exams now sit under the lectures.)
 const SUBS = [["lectures", "Lectures"], ["grades", "Grades"], ["files", "Files"]];
@@ -19,7 +19,7 @@ const gradeText = (c) => {
   const graded = (c.assignments || []).some((a) => a.graded) || (c.current_score ?? 0) > 0;
   return c.current_score != null && graded ? `${Math.round(c.current_score * 10) / 10}%${c.current_grade ? " " + c.current_grade : ""}` : null;
 };
-const chip = (pct) => h("span", { class: "mchip", title: "Learned" }, h("i", { style: `width:${Math.round(pct * 100)}%` }));
+const chip = (pct) => h("span", { class: "mchip", title: "Locked in" }, h("i", { style: `width:${Math.round(pct * 100)}%` }));
 
 views.courses = async (root) => {
   root.replaceChildren();
@@ -104,7 +104,7 @@ async function openExport() {
       h("p", { class: "hint" }, "Quizzes, tests and outside tools are never opened, and locked items are skipped; both are listed in “_Not included.txt” inside.")),
     h("div", { class: "sheet-sec" }, h("div", { class: "sheet-label" }, "Saving"),
       h("p", { class: "hint", style: "margin-top:0" }, `Chrome asks where to save it. It's one zip named like course-backup-${new Date().toISOString().slice(0, 10)}_1430.zip.`),
-      h("div", { class: "note desc" }, h("b", {}, "Tip: "), "unzip it and add the course folders to a Claude Project, ChatGPT Project or Gemini Gem. Your AI then has your whole course as context for every chat. ",
+      h("div", { class: "note desc" }, h("b", {}, "Tip: "), "unzip it and add the course folders to a Claude Project, ChatGPT Project or Gemini Gem. Your assistant then has your whole course as context for every chat. ",
         h("button", { class: "linkish", onclick: async () => { await copyText(PROJECT_INSTRUCTIONS); toast("Project instructions copied. Paste them into the project's instructions."); } }, "Copy project instructions"))),
     goBtn));
   label();
@@ -143,12 +143,53 @@ async function coursePage(root, c) {
   root.append(h("div", { class: "course-head", style: `--cc:${courseColor(c.id)}` },
     h("button", { class: "ghost", "aria-label": "All courses", onclick: () => go("courses", { course: null }) }, icon("back", 20)),
     h("div", { class: "grow" }, h("b", {}, c.name), h("div", { class: "meta" }, [c.code !== c.name ? c.code : null, gradeText(c)].filter(Boolean).join(" · "))),
+    syllabusButton(c),
     h("a", { class: "ghost", href: `${state.settings.canvasUrl}/courses/${c.id}`, target: "_blank", "aria-label": "Open in Canvas", title: "Open in Canvas" }, icon("link", 18))));
+  // Recent announcements for this course (they used to be on Home)
+  const anns = (state.snapshot?.announcements || []).filter((a) => a.course_id === c.id).slice(0, 5);
+  if (anns.length) root.append(h("details", { class: "card course-ann" }, h("summary", {}, h("b", {}, "Announcements"), h("small", {}, ` · ${anns[0].title}`)),
+    anns.map((a) => h("div", { class: "item" }, h("div", { class: "main" }, h("a", { class: "name", href: a.url, target: "_blank" }, a.title), h("div", { class: "meta" }, shortDate(a.posted_at)))))));
   root.append(h("div", { class: "subtabs", role: "tablist", "aria-label": "Course sections" }, SUBS.map(([v, l]) =>
     h("button", { role: "tab", "aria-selected": sub === v, onclick: () => { state.courseSub = v; rerender(); } }, l))));
   const body = h("div", {});
   root.append(body);
   await ({ lectures, grades, files }[sub] || lectures)(body, c);
+}
+
+// ---------- Syllabus: opens the syllabus file itself (wherever it is); ⋯ lets the student pick the right one ----------
+function syllabusButton(c) {
+  const open = async (e) => {
+    const b = e.currentTarget; b.disabled = true;
+    try {
+      const r = await send("SYLLABUS_FILE", { courseId: c.id });
+      if (r.kind === "page" && r.empty) toast("No syllabus file found in this course. Use ⋯ to pick it from the course's files.", { ms: 8000 });
+      chrome.tabs.create({ url: r.url });
+    } catch (err) { toast(err.message, { error: true }); } finally { b.disabled = false; }
+  };
+  const menu = h("details", { class: "menu row-menu syl-menu" },
+    h("summary", { class: "ghost small", title: "Syllabus options", "aria-label": "Syllabus options" }, icon("more", 16)),
+    h("div", { class: "menu-list", role: "menu" }, h("button", { role: "menuitem", onclick: () => { menu.open = false; chooseSyllabus(c); } }, "Choose the syllabus file")));
+  return h("span", { class: "syl-box" }, h("button", { class: "btn tiny soft", onclick: open, title: "Open this course's syllabus" }, "Syllabus"), menu);
+}
+async function chooseSyllabus(c) {
+  const dlg = $("#sheet");
+  const close = () => dlg.close();
+  const list = h("div", { class: "checks" }, empty("clock", "Loading the course's files…"));
+  dlg.replaceChildren(h("div", { class: "sheet-in" },
+    h("div", { class: "sheet-head" }, h("div", { class: "grow" }, h("b", {}, "Choose the syllabus file"), h("div", { class: "meta" }, c.code || c.name)),
+      h("button", { class: "ghost", "aria-label": "Close", onclick: close }, icon("close", 18))),
+    h("div", { class: "sheet-sec" }, list)));
+  if (!dlg.open) dlg.showModal();
+  const files = await send("SYLLABUS_CHOICES", { courseId: c.id }).catch(() => []);
+  const cur = (state.settings.syllabusPick || {})[c.id]?.id;
+  list.replaceChildren(...(files.length ? files.map((f) => h("button", { class: "pick-row" + (f.id === cur ? " on" : ""), onclick: async () => {
+    await saveSettings({ syllabusPick: { ...(state.settings.syllabusPick || {}), [c.id]: { id: f.id, name: f.name } } });
+    // what was read from the old one is read again from this file
+    const st = await chrome.storage.local.get(["syllabusFile", "syllabusText"]);
+    for (const k of ["syllabusFile", "syllabusText"]) if (st[k]) delete st[k][c.id];
+    await chrome.storage.local.set(st);
+    close(); toast(`“${f.name}” is this course's syllabus now.`, { ms: 5000 });
+  } }, icon("file", 16), h("span", { class: "grow" }, f.name), f.id === cur ? icon("check", 14) : null)) : [h("p", { class: "muted" }, "No documents in this course's Files.")]));
 }
 
 // ---------- Lectures ----------
@@ -158,6 +199,10 @@ async function lectures(root, c) {
   // One row: which kinds of things to list (remembered per course), and a "⋯" menu.
   const menuBox = h("span", { class: "lec-menu-box" });
   const kindBox = h("div", { class: "kind-chips", role: "group", "aria-label": "Show in this list" });
+  // Practice exam: one button at the top. Says how ready you are when an exam is coming.
+  const pexBox = h("div", { class: "pex-entry-box" });
+  root.append(pexBox);
+  import("../practiceexam.js").then((px) => px.entryTile(c.id)).then((t) => t && pexBox.append(t)).catch(() => {});
   root.append(h("div", { class: "card tight lec-top" }, kindBox, menuBox));
   lectureMenu(menuBox, c, null);
   // Lecture settings: folded away behind the "Settings" button in the bar above the lectures.
@@ -172,14 +217,13 @@ async function lectures(root, c) {
       if (want) { toast("Reading lectures… you can keep using CampusPilot."); send("LIBRARY_SYNC", { courseIds: [c.id] }).then(() => { delete state.lectureCache[c.id]; rerender(); }).catch((err) => toast(err.message, { error: true })); }
     }),
     masteryLevelPicker(c),
-    autoListToggle(c),
     h("button", { class: "btn small soft block", style: "margin-top:10px", onclick: () => { state.lectureSettings = null; rerender(); } }, "Done")));
   const offer = attachOfferCard();
   if (offer) root.append(offer);
 
   const box = h("div", {}, empty("clock", "Loading lectures…"));
   root.append(box);
-  // Recordings come after the lectures (video speed is in Settings › Connections › Lecture videos).
+  // Recordings come after the lectures (video speed is a switch on Home).
   const vidBox = h("div", {});
   root.append(vidBox);
   videosSection(c).then((el) => el ? vidBox.replaceWith(el) : vidBox.remove()).catch((e) => vidBox.replaceWith(h("div", { class: "note" }, `Lecture videos: ${e.message}`)));
@@ -187,6 +231,9 @@ async function lectures(root, c) {
   const examBox = h("div", {});
   root.append(examBox);
   examsCard(c).then((el) => examBox.replaceWith(el)).catch(() => examBox.remove());
+  // "Content missing? Add it yourself": the very last thing in Lectures.
+  const addBox = h("div", {});
+  root.append(addBox);
 
   let list;
   try { list = await lecturesFor(c.id); } catch (e) { box.replaceChildren(empty("alert", e.message)); return; }
@@ -199,16 +246,15 @@ async function lectures(root, c) {
   state.aiKinds = aiKinds;
   const kindOf = (l) => lectureKind(l, over, s.moduleKindOverride || {}, aiKinds);
   const viewOf = (l) => (kindOf(l) === "lecture" ? lectureTier(l, s.lectureTierOverride || {}, aiKinds) : kindOf(l));
-  // Items the title rules can't place: Gemma sorts them from their titles, then reads the first page of the ones that
-  // still aren't clear (Gemini only; then this list redraws).
-  import("../triage.js").then((T) => T.triageCourse(c, list)).catch(() => {});
+  // Items the title rules can't place are sorted in the background (lib/triage.js, run by the curator).
   const want = shownSet((s.lectureShow || {})[c.id]);
   const counts = Object.fromEntries(VIEW_KINDS.map(([k]) => [k, list.filter((l) => viewOf(l) === k).length]));
   kindBox.replaceChildren(...VIEW_KINDS.filter(([k]) => counts[k]).map(([k, label]) => h("button", { class: "kind-chip" + (want.has(k) ? " on" : ""), "aria-pressed": String(want.has(k)),
     title: want.has(k) ? `Hide ${label.toLowerCase()}` : `Show ${label.toLowerCase()}`,
     onclick: async () => { want.has(k) ? want.delete(k) : want.add(k); await saveSettings({ lectureShow: { ...(state.settings.lectureShow || {}), [c.id]: [...want] } }); rerender(); } },
     label, h("small", {}, String(counts[k])))));
-  const shown = state.arranging === c.id ? list : list.filter((l) => want.has(viewOf(l))); // arranging shows every module
+  // (everything from JupyterHub is always listed, in its own folder)
+  const shown = state.arranging === c.id ? list : list.filter((l) => l.module_id === "jhub" || l.module_id === "mine" || want.has(viewOf(l))); // arranging shows every module
   box.replaceChildren();
   const fresh = shown.filter((l) => l.is_new);
   const markSeen = fresh.length
@@ -216,29 +262,21 @@ async function lectures(root, c) {
   // With Gemini running here: one click sets up every lecture in the list (checklists, then all their questions).
   // "Set up lectures…": pick some, a whole section, or all (only lectures that aren't set up yet).
   const { checklists: setUp = {} } = await chrome.storage.local.get("checklists");
-  const isLecture = (l) => kindOf(l) === "lecture" && ["File", "Page", "Notebook"].includes(l.type);
+  const isLecture = (l) => kindOf(l) === "lecture" && STUDY_TYPES.includes(l.type);
   setupCtx = { courseId: c.id, isLecture, setUp, tierOf: viewOf };
   const anyTodo = list.some((l) => isLecture(l) && !setUp[l.key]);
-  const setupAll = anyTodo ? { label: "Set up lectures…", run: () => openSetupSheet(c) } : null;
+  const setupAll = anyTodo ? { label: "Curate lectures…", run: () => openSetupSheet(c) } : null;
   lectureMenu(menuBox, c, markSeen, setupAll);
-  if (!shown.length) {
-    box.append(empty("inbox", list.length ? "Nothing of the kinds you picked. Tap a kind above to show it." : "No lectures found in this course's modules yet."));
-    return;
-  }
-  drawModules(box, c, list, shown, qs, quizzes, markSeen);
+  if (!shown.length) box.append(empty("inbox", list.length ? "Nothing of the kinds you picked. Tap a kind above to show it." : "No lectures found in this course's modules yet."));
+  else drawModules(box, c, list, shown, qs, quizzes, markSeen);
+  addBox.replaceChildren(addYourselfCard(c));
 }
 // The "⋯" menu next to the lecture filter: mark new ones seen, arrange modules, lecture settings.
-// Every lecture's checklist, one after another; each one's rounds of questions follow it (mastery.js), so each lecture
-// is ready to study as soon as its turn is done. Runs in the "For your AI" list with the progress bar.
+// Lectures the student picked (extra material, older ones) are curated in the background, in the order picked.
 async function setupLectures(c, todo) {
-  const Q = await import("../queue.js");
-  // Most recent lectures first: they're what the next homework and exam need, so if the day's free requests run out,
-  // those are already done.
   todo = [...todo].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
-  let n = 0;
-  for (const l of todo) if (await Q.addJob({ kind: "checklist", courseId: c.id, course: c.code || c.name, lecture: l }, { quiet: true })) n++;
-  toast(ai().direct ? `Setting up ${n} lecture${n === 1 ? "" : "s"}. Progress is in the bar at the bottom.` : `${n} lecture${n === 1 ? "" : "s"} added to your list for ${ai().name}. Press Send for each.`, { ms: 7000 });
-  if (!state.queueRun && !state.pending) await Q.startQueue();
+  const n = await send("CURATE_ADD", { jobs: todo.map((l) => ({ kind: "checklist", key: l.key, courseId: c.id, lecture: l })), front: true });
+  toast(`Curating ${n || todo.length} lecture${(n || todo.length) === 1 ? "" : "s"}. Each one is ready to study in a few minutes.`, { ms: 6000 });
 }
 
 // The lectures tab's sections (modules) as last shown, so the sheet lists them in the same order.
@@ -276,7 +314,7 @@ function openSetupSheet(c, { only = null } = {}) {
           h("label", { class: "su-head" }, box(gOpen.length > 0 && n === gOpen.length, n > 0 && n < gOpen.length, g.name, (e) => { gOpen.forEach((l) => (e.target.checked ? pick.add(l.key) : pick.delete(l.key))); draw(); }, !gOpen.length),
             h("span", { class: "grow" }, g.name), h("small", { class: "muted" }, gOpen.length ? `${n} of ${gOpen.length}` : "All set up")),
           g.items.map((l) => ctx.setUp[l.key]
-            ? h("div", { class: "su-row done" }, h("span", { class: "su-tick", "aria-hidden": "true" }, icon("check", 14)), h("span", { class: "grow" }, l.title), h("small", {}, "Set up"))
+            ? h("div", { class: "su-row done" }, h("span", { class: "su-tick", "aria-hidden": "true" }, icon("check", 14)), h("span", { class: "grow" }, l.title), h("small", {}, "Curated"))
             : h("label", { class: "su-row" }, box(pick.has(l.key), false, l.title, (e) => { e.target.checked ? pick.add(l.key) : pick.delete(l.key); draw(); }), h("span", { class: "grow" }, l.title),
               extra(l) ? h("span", { class: "pill extra" }, "Extra") : null)));
       }));
@@ -286,14 +324,12 @@ function openSetupSheet(c, { only = null } = {}) {
       h("button", { class: "btn small soft", onclick: () => { pick.clear(); add.forEach((l) => pick.add(l.key)); draw(); } }, `Additional only (${add.length})`)));
     const n = pick.size;
     go_.disabled = !n;
-    go_.textContent = n ? `Set up ${n} lecture${n === 1 ? "" : "s"}` : "Pick lectures to set up";
-    note.textContent = !n ? "" : ai().direct
-      ? `Gemini does them one lecture at a time (checklist, then every round of questions): about ${n * 5} requests, a few minutes per lecture. You can study each one as soon as it's done.`
-      : `Each one goes in your list for ${ai().name}; you press Send for each.`;
+    go_.textContent = n ? `Curate ${n} lecture${n === 1 ? "" : "s"}` : "Pick lectures to curate";
+    note.textContent = !n ? "" : "Curated in the background. Each one is ready to study a few minutes after it starts.";
   };
   go_.onclick = async () => { const list = todo(); dlg.close(); await setupLectures(c, list); };
   dlg.replaceChildren(h("div", { class: "sheet-in" },
-    h("div", { class: "sheet-head" }, h("div", { class: "grow" }, h("b", {}, "Set up lectures"), h("div", { class: "meta" }, only ? `Starting with ${only}. Tick more if you like.` : "Pick some, a whole section, or all of them.")),
+    h("div", { class: "sheet-head" }, h("div", { class: "grow" }, h("b", {}, "Curate lectures"), h("div", { class: "meta" }, only ? `Starting with ${only}. Tick more if you like.` : "Core lectures are curated by themselves. Pick extra ones here.")),
       h("button", { class: "ghost", "aria-label": "Close", onclick: () => dlg.close() }, icon("close", 18))),
     body, h("div", { class: "su-foot" }, go_, note)));
   draw();
@@ -324,23 +360,11 @@ const LEVELS = {
 function masteryLevelPicker(c) {
   const cur = (state.settings.masteryLevel || {})[c.id] || "solid";
   return h("div", { class: "mastery-level" },
-    h("div", { class: "field", style: "margin:10px 0 4px" }, "In this course, “learned” means"),
+    h("div", { class: "field", style: "margin:10px 0 4px" }, "In this course, “locked in” means"),
     seg([["quick", "Quick"], ["solid", "Solid"], ["deep", "Deep"]], cur, async (v) => {
       await saveSettings({ masteryLevel: { ...(state.settings.masteryLevel || {}), [c.id]: v } }); rerender();
-    }, "Learned means"),
+    }, "Locked in means"),
     h("div", { class: "hint" }, LEVELS[cur]));
-}
-
-// New lectures in this course join the "For your AI" list (on once a checklist is made here).
-function autoListToggle(c) {
-  const box = h("div", {});
-  chrome.storage.local.get("checklists").then(async ({ checklists = {} }) => {
-    const Q = await import("../queue.js");
-    const on = !!Q.autoFor(c.id, checklists);
-    box.replaceChildren(toggle("Add new lectures to my AI list", on ? "Each new lecture's checklist joins Home › For your AI, ready when you are." : "Off: build checklists yourself from each lecture's menu.", on,
-      async (want) => { await Q.setAuto(c.id, want); if (want) Q.checkNewLectures({ force: true }); rerender(); }));
-  });
-  return box;
 }
 
 // ---------- Module groups: pin, reorder, collapse and hide (per course, synced). Nothing changes in Canvas. ----------
@@ -468,44 +492,142 @@ function moduleMenu(courseId, g) {
           } }, label))] : null,
       current ? h("button", { role: "menuitem", onclick: async () => { const m = { ...(state.settings.moduleKindOverride || {}) }; delete m[mk]; await saveSettings({ moduleKindOverride: m }); rerender(); } }, "Let CampusPilot decide again") : null,
       setupCtx?.courseId === courseId && g.items.some((l) => setupCtx.isLecture(l) && !setupCtx.setUp[l.key])
-        ? [h("div", { class: "menu-label" }, "Lectures"), h("button", { role: "menuitem", onclick: () => { menu.open = false; const c = courseById(courseId); if (c) openSetupSheet(c, { only: g.name }); } }, "Set up this section's lectures…")] : null));
+        ? [h("div", { class: "menu-label" }, "Lectures"), h("button", { role: "menuitem", onclick: () => { menu.open = false; const c = courseById(courseId); if (c) openSetupSheet(c, { only: g.name }); } }, "Curate this section's lectures…")] : null));
   const away = (e) => { if (!menu.isConnected) return document.removeEventListener("click", away, true); if (menu.open && !menu.contains(e.target)) menu.open = false; };
   document.addEventListener("click", away, true);
   return menu;
 }
 
+// A word for a file CampusPilot doesn't study from.
+function looksLike(l) {
+  const m = String(l.file_type || "").toLowerCase(), n = `${l.file_name || ""} ${l.title || ""}`.toLowerCase();
+  if (/^audio\//.test(m) || /\.(mp3|m4a|wav|aac|ogg|flac|aiff?)\b/.test(n)) return "Audio";
+  if (/^video\//.test(m) || /\.(mp4|mov|m4v|webm|avi|mkv)\b/.test(n)) return "Video file";
+  if (/^image\//.test(m) || /\.(png|jpe?g|gif|webp|heic|svg)\b/.test(n)) return "Picture";
+  if (/html/.test(m) || /\.html?\b/.test(n)) return "Web page file";
+  if (/spreadsheet|excel|csv/.test(m) || /\.(xlsx?|csv|tsv)\b/.test(n)) return "Spreadsheet";
+  if (/zip/.test(m) || /\.(zip|rar|7z)\b/.test(n)) return "Zip file";
+  return "File";
+}
+// ---------- moving items (the student's choice always wins, and is remembered and synced) ----------
+const MOVE_LABEL = { priority: "Lectures", additional: "Extra", exam: "Practice exams", homework: "Homework", other: "Not study material" };
+// Look-alikes: the same name apart from numbers ("Supplemental practice 1", "Supplemental practice 2").
+const namePattern = (t) => String(t || "").toLowerCase().replace(/\.[a-z0-9]{2,5}$/, "").replace(/\d+/g, "#").replace(/[^a-z#]+/g, " ").trim();
+const viewOfItem = (l) => { const s = state.settings; const k = lectureKind(l, s.lectureKindOverride || {}, s.moduleKindOverride || {}, state.aiKinds || {}); return k === "lecture" ? lectureTier(l, s.lectureTierOverride || {}, state.aiKinds || {}) : k; };
+async function moveItems(courseId, items, k, { offerSimilar = false } = {}) {
+  const t = k === "priority" || k === "additional" ? k : null;
+  const kinds = { ...(state.settings.lectureKindOverride || {}) }, tiers = { ...(state.settings.lectureTierOverride || {}) };
+  for (const l of items) { kinds[l.key] = t ? "lecture" : k; if (t) tiers[l.key] = t; else delete tiers[l.key]; }
+  await saveSettings({ lectureKindOverride: kinds, lectureTierOverride: tiers });
+  // out of Lectures: stop curating them; into Lectures: they're curated in the background (background.js watches)
+  if (k !== "priority") for (const l of items) send("CURATE_DROP", { key: l.key }).catch(() => {});
+  rerender();
+  const where = MOVE_LABEL[k];
+  if (!offerSimilar || items.length !== 1) { toast(`Moved ${items.length === 1 ? `“${items[0].title}”` : `${items.length} items`} to ${where}.`, { ms: 5000 }); return; }
+  const pat = namePattern(items[0].title);
+  const list = await lecturesFor(courseId).catch(() => []);
+  const similar = pat.includes("#") ? list.filter((x) => x.key !== items[0].key && namePattern(x.title) === pat && viewOfItem(x) !== k) : [];
+  toast(`Moved “${items[0].title}” to ${where}.`, similar.length ? { ms: 12000, action: { label: `Move all ${similar.length} similar ${similar.length === 1 ? "one" : "ones"} too`, run: () => moveItems(courseId, similar, k) } } : { ms: 5000 });
+}
+
 function lectureRow(courseId, l, qs) {
-  const isSlides = l.type === "File";
+  const isSlides = l.type === "File" || (l.type === "HubFile" || l.type === "Upload") && /\.(qmd|rmd|html?|pptx|pdf)$/i.test(l.file_name || "");
   const st = scopeStats(qs);
   const kind = lectureKind(l, state.settings.lectureKindOverride || {}, state.settings.moduleKindOverride || {}, state.aiKinds || {});
   const tier = kind === "lecture" ? lectureTier(l, state.settings.lectureTierOverride || {}, state.aiKinds || {}) : null;
-  const setKind = async (k) => {
-    const t = k === "priority" || k === "additional" ? k : null;
-    const patch = { lectureKindOverride: { ...(state.settings.lectureKindOverride || {}), [l.key]: t ? "lecture" : k } };
-    if (t) patch.lectureTierOverride = { ...(state.settings.lectureTierOverride || {}), [l.key]: t };
-    await saveSettings(patch); rerender();
-  };
+  const setKind = (k) => moveItems(courseId, [l], k, { offerSimilar: true });
   const viewNow = tier || kind;
   const ai = (state.aiKinds || {})[l.key];
   const menu = h("details", { class: "menu row-menu" },
     h("summary", { class: "ghost small", title: "More", "aria-label": `More for ${l.title}` }, icon("more", 16)),
     h("div", { class: "menu-list", role: "menu" },
-      h("a", { role: "menuitem", href: l.url, target: "_blank" }, l.type === "Notebook" ? "Open in JupyterHub" : "Open in Canvas"),
-      h("div", { class: "menu-label" }, "This is"),
-      VIEW_KINDS.map(([k, label]) => h("button", { role: "menuitemradio", "aria-checked": String(k === viewNow), class: k === viewNow ? "on" : "", onclick: () => setKind(k) },
-        k === "priority" ? "A priority lecture (core)" : k === "additional" ? "Additional material (optional)" : label === "Practice exams" ? "A practice exam" : label)),
+      l.url ? h("a", { role: "menuitem", href: l.url, target: "_blank" }, l.type === "Notebook" || l.type === "HubFile" ? "Open on JupyterHub" : "Open in Canvas") : null,
+      l.type === "Upload" ? h("button", { role: "menuitem", onclick: () => removeUpload(courseId, l) }, "Remove from CampusPilot") : null,
+      h("div", { class: "menu-label" }, "Move to"),
+      VIEW_KINDS.map(([k]) => h("button", { role: "menuitemradio", "aria-checked": String(k === viewNow), class: k === viewNow ? "on" : "", onclick: () => setKind(k) }, MOVE_LABEL[k])),
       ai?.by === "content" && !(state.settings.lectureKindOverride || {})[l.key] ? h("div", { class: "menu-note" }, ai.study === false ? "Sorted after reading it: nothing to study in it." : "Sorted after reading its first page.") : null));
   const away = (e) => { if (!menu.isConnected) return document.removeEventListener("click", away, true); if (menu.open && !menu.contains(e.target)) menu.open = false; };
   document.addEventListener("click", away, true);
+  // Not something CampusPilot can study from (an .mp3, a picture, an .html file…): it just opens in Canvas.
+  if (!studyable(l) && !(state.settings.lectureKindOverride || {})[l.key]) {
+    const what = l.type !== "File" ? l.type : fileFormat(l) === "unknown" ? "File" : looksLike(l);
+    return h("div", { class: "lec no-study" + (l.is_new ? " new" : "") },
+      h("a", { class: "lec-main", href: l.url, target: "_blank", rel: "noopener", "aria-label": `${l.title}: open in Canvas` },
+        h("span", { class: "icon", "aria-hidden": "true" }, icon("file", 20)),
+        h("span", { class: "grow" }, h("b", {}, l.title),
+          h("small", {}, [`${what} · opens in Canvas`, l.date ? shortDate(l.date) : null].filter(Boolean).join(" · ")))),
+      menu);
+  }
   return h("div", { class: "lec" + (l.is_new ? " new" : "") },
     h("button", { class: "lec-main", onclick: () => openSheet(lectureScope(courseId, l)), "aria-label": `${l.title}: learn, flashcards, test` },
       h("span", { class: "icon", "aria-hidden": "true" }, icon(isSlides ? "slides" : "file", 20)),
       h("span", { class: "grow" }, h("b", {}, l.title),
-        h("small", {}, [l.type === "Notebook" ? (l.pages ? `Notebook · ${l.pages} cells` : "Notebook") : isSlides ? (l.pages ? `${l.pages} ${String(l.unit || "page").toLowerCase()}s` : "Slides") : "Page", l.date ? shortDate(l.date) : null].filter(Boolean).join(" · "))),
-      st.total ? h("span", { class: "lec-prog" }, chip(st.mastery), h("small", { title: `${Math.round(st.mastery * 100)}% learned` }, st.due ? `${st.due} due` : `${Math.round(st.mastery * 100)}%`)) : null,
+        h("small", {}, [l.type === "Notebook" ? (l.pages ? `Notebook · ${l.pages} cells` : "Notebook")
+          : l.type === "HubFile" || l.type === "Upload" ? [l.type === "Upload" ? "Added by you" : null, fileWord(l.file_name), l.pages ? `${l.pages} ${String(l.unit || "slide").toLowerCase()}s` : null].filter(Boolean).join(" · ")
+          : isSlides ? (l.pages ? `${l.pages} ${String(l.unit || "page").toLowerCase()}s` : "Slides") : "Page", l.date ? shortDate(l.date) : null].filter(Boolean).join(" · "))),
+      st.total ? (() => { // how much of it you've answered right at least once
+        const real = qs.filter((q) => q.type !== "card"), done = real.length ? real.filter((q) => (q.right || 0) > 0).length / real.length : 0;
+        return h("span", { class: "lec-prog" }, chip(done), h("small", { title: `${Math.round(done * 100)}% of its questions answered right at least once` }, st.due ? `${st.due} due` : `${Math.round(done * 100)}%`)); })() : null,
       tier === "additional" ? h("span", { class: "pill extra", title: "Additional: optional or supplementary material" }, "Extra") : null,
       l.is_new ? h("span", { class: "pill new" }, "New") : null),
     menu);
+}
+
+// "Quarto slides", "PDF"… for files from the hub and files added by hand.
+const fileWord = (name = "") => {
+  const e = (String(name).match(/\.([a-z]+)$/i)?.[1] || "").toLowerCase();
+  return { qmd: "Quarto", rmd: "R Markdown", md: "Notes", markdown: "Notes", html: "Slides", htm: "Slides", pdf: "PDF", pptx: "PowerPoint", docx: "Word", txt: "Text" }[e] || "File";
+};
+
+// ---------- "Content missing? Add it yourself" ----------
+// For the course whose lectures aren't all in Canvas (a slide deck emailed out, notes on a course website): the
+// student adds the file, and it becomes a lecture like any other. The file is kept in CampusPilot's file store on this
+// computer (and backed up to their Drive with the lecture files, when signed in); only the list syncs.
+const ADD_TYPES = ".pdf,.pptx,.docx,.md,.qmd,.Rmd,.html,.htm,.txt";
+function addYourselfCard(c) {
+  const input = h("input", { type: "file", accept: ADD_TYPES, multiple: true, hidden: true, onchange: async (e) => {
+    const files = [...(e.target.files || [])]; e.target.value = "";
+    if (files.length) await addUploads(c, files);
+  } });
+  return h("div", { class: "add-yourself" },
+    h("div", { class: "grow" }, h("b", {}, "Content missing?"), h("small", {}, "Add a lecture file yourself: PDF, PowerPoint, Word, Quarto, Markdown or HTML.")),
+    h("button", { class: "btn small soft", onclick: () => input.click() }, icon("upload", 15), " Add a file"), input);
+}
+async function addUploads(c, files) {
+  const fc = await import("../../lib/filecache.js");
+  const { myUploads = {} } = await chrome.storage.local.get("myUploads");
+  const rec = myUploads[c.id] || { items: [] };
+  let added = 0;
+  const skipped = []; // said once at the end, with what was added
+  for (const f of files) {
+    if (f.size > fc.MAX_FILE) { skipped.push(`“${f.name}” is over ${Math.round(fc.MAX_FILE / 1e6)} MB`); continue; }
+    if (!/\.(pdf|pptx|docx|md|qmd|rmd|html?|txt|markdown)$/i.test(f.name)) { skipped.push(`“${f.name}” isn't a file CampusPilot can read`); continue; }
+    const buf = await f.arrayBuffer();
+    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-1", buf))].slice(0, 8).map((b) => b.toString(16).padStart(2, "0")).join("");
+    if (rec.items.some((u) => u.id === hash)) { skipped.push(`“${f.name}” is already in this course`); continue; }
+    await fc.putFile({ id: `up:${hash}`, url: `upload:${hash}`, name: f.name }, buf, { name: f.name, type: f.type || "" });
+    const title = f.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+    rec.items.push({ id: hash, title: title.charAt(0).toUpperCase() + title.slice(1), name: f.name, type: f.type || "", size: f.size, date: new Date().toISOString(), kind: "lecture" });
+    added++;
+  }
+  const why = skipped.length ? ` Not added: ${skipped.join("; ")}.` : "";
+  if (!added) return toast(`${skipped.join("; ")}.${skipped.some((x) => /can't read/.test(x)) ? " It takes PDF, PowerPoint, Word, Quarto, Markdown or HTML." : ""}`, { error: true, ms: 8000 });
+  myUploads[c.id] = { ...rec, at: Date.now() };
+  await chrome.storage.local.set({ myUploads });
+  state.lectureCache[c.id] = null;
+  toast((added === 1 ? "Added. It's under “Added by you”: open it to learn from it like any other lecture." : `Added ${added} files under “Added by you”.`) + why, { ms: why ? 9000 : 7000 });
+  rerender();
+}
+async function removeUpload(courseId, l) {
+  const { myUploads = {} } = await chrome.storage.local.get("myUploads");
+  const rec = myUploads[courseId]; if (!rec) return;
+  myUploads[courseId] = { items: rec.items.filter((u) => u.id !== l.upload_id), at: Date.now() };
+  await chrome.storage.local.set({ myUploads });
+  const lib = await import("../../lib/library.js");
+  await lib.deleteDoc(l.doc_key).catch(() => {});
+  state.lectureCache[courseId] = null;
+  toast(`Removed “${l.title}”.`);
+  rerender();
 }
 
 // ---------- Grades (Grade Ledger) ----------
@@ -560,12 +682,12 @@ function noWeightsHelp(c, rec) {
   return h("div", { class: "card tight", style: "margin:8px 0 0" },
     rec.checked?.length ? h("div", { class: "hint" }, "Checked: ", rec.checked.map((x) => `${x.name} (${why(x)})`).join(" · ")) : null,
     h("div", { class: "actions" },
-      act("Read the weights with my AI", async () => {
+      act("Read the weights from the syllabus", async () => {
         const r = await send("SYLLABUS_FOR_AI", { courseId: c.id });
         if (!r.texts.length && !r.files.length) throw new Error("No syllabus found in this course. Type the weights into the calculator instead.");
         await handToAI(weightsPrompt({ course: c.name, texts: r.texts, attached: r.files.map((f) => f.name) }), { expect: "weights", meta: { courseId: c.id }, title: c.code || c.name, files: r.files });
       }, { cls: "btn small", ico: "spark", busyLabel: "Gathering…" }),
-      h("a", { class: "btn small secondary", href: `${state.settings.canvasUrl}/courses/${c.id}/assignments/syllabus`, target: "_blank" }, "Open syllabus")));
+      h("button", { class: "btn small secondary", onclick: async () => { const r = await send("SYLLABUS_FILE", { courseId: c.id }).catch(() => null); chrome.tabs.create({ url: r?.url || `${state.settings.canvasUrl}/courses/${c.id}/assignments/syllabus` }); } }, "Open syllabus")));
 }
 views.openGrades = (courseId) => openCourse(courseId, "grades");
 
@@ -575,29 +697,19 @@ async function files(root, c) {
   const name = c.code || c.name;
   const zipMsg = (r) => r.empty ? "Nothing found to download." : r.zips.length ? `Saved ${plural(r.done, "file")} as ${plural(r.zips.length, "zip")} in Downloads › CampusPilot${r.skipped ? ` (${r.skipped} unchanged skipped)` : ""}` : "Everything is already downloaded.";
   root.append(h("div", { class: "card" }, h("h3", {}, "Course files"),
-    h("p", { class: "muted desc", style: "margin-top:0" }, "Slides, PDFs and readings as one zip, keeping the course's folders. Next time only new or changed files are included."),
-    h("div", { class: "actions" },
-      act("Download", async () => {
-        await askFileHostAccess();
-        const est = await send("COURSE_FILES_ZIP", { courseId: c.id, onlyNew: true, estimate: true });
-        if (!confirmSize(est.bytes, `${plural(est.count || 0, "new file")}`)) return;
-        toast(zipMsg(await send("COURSE_FILES_ZIP", { courseId: c.id, onlyNew: true })), { ms: 8000 });
-      }, { ico: "download", busyLabel: "Zipping…" }),
-      act("Everything again", async () => {
-        const est = await send("COURSE_FILES_ZIP", { courseId: c.id, onlyNew: false, estimate: true });
-        if (!confirmSize(est.bytes, `All ${plural(est.count || 0, "file")}`)) return;
-        toast(zipMsg(await send("COURSE_FILES_ZIP", { courseId: c.id, onlyNew: false })), { ms: 8000 });
-      }, { cls: "btn secondary", busyLabel: "Zipping…" })),
+    h("p", { class: "muted desc", style: "margin-top:0" }, "Everything in one zip: the course's slides, PDFs and readings (keeping its folders) and everything you've turned in, one folder per assignment."),
+    act("Download", async () => {
+      await askFileHostAccess();
+      const est = await send("COURSE_FILES_ZIP", { courseId: c.id, mine: true, onlyNew: false, estimate: true });
+      if (!confirmSize(est.bytes, `${plural(est.count || 0, "file")}`)) return;
+      toast(zipMsg(await send("COURSE_FILES_ZIP", { courseId: c.id, mine: true, onlyNew: false })), { ms: 8000 });
+    }, { cls: "btn block", ico: "download", busyLabel: "Zipping…" }),
     toggle("Keep lecture slides in Downloads", "Copies of this course's lecture files in Downloads › CampusPilot › " + name + " › Lectures, updated when they change", (s.libraryMirror || []).includes(c.id), async (v) => {
       const set = new Set(s.libraryMirror || []); v ? set.add(c.id) : set.delete(c.id);
       const lib = new Set(s.libraryCourses || []); if (v) lib.add(c.id);
       await saveSettings({ libraryMirror: [...set], libraryCourses: [...lib] });
       if (v) send("LIBRARY_SYNC", { courseIds: [c.id] }).catch((e) => toast(e.message, { error: true }));
     })));
-
-  root.append(h("div", { class: "card" }, h("h3", {}, "My submissions"),
-    h("p", { class: "muted desc", style: "margin-top:0" }, "Everything you've turned in for this course, one folder per assignment."),
-    act("Download my submissions", async () => toast(zipMsg(await send("COURSE_FILES_ZIP", { courseId: c.id, courseFiles: false, mine: true, onlyNew: false })), { ms: 8000 }), { cls: "btn block secondary", ico: "download", busyLabel: "Zipping…" })));
 
   // Optional connections: only for courses where the student turned them on (Settings › Connections).
   if (connOn(state.settings, "gradescope", c.id)) {
@@ -607,7 +719,7 @@ async function files(root, c) {
   }
   if (connOn(state.settings, "jupyter", c.id)) root.append(await notebooksCard(c));
 
-  root.append(h("p", { class: "hint", style: "text-align:center" }, "Want this whole course in one zip, or as context for an AI project? Use Courses › Export courses. Gradescope and Jupyter notebooks can be turned on in Settings › Connections."));
+  root.append(h("p", { class: "hint", style: "text-align:center" }, "Want this whole course in one zip? Use Courses › Export courses. Gradescope and Jupyter notebooks can be turned on in Settings › Connections."));
 }
 
 // Jupyter notebooks for this course. Each course can use its own hub (found from the course's
@@ -678,49 +790,22 @@ async function notebooksCard(c) {
       }, { cls: "btn small block", attrs: { style: "margin-top:8px" } }));
     return box;
   }
-  // What each notebook folder holds: lecture material becomes lectures (checklists, questions); assignments only
-  // help the study plan (their questions, never your answers); skipped folders are left alone.
-  const dirs = notebookDirs(J.scan.files, mine, (s.jupyterKinds || {})[c.id] || {});
-  const setKind = async (dir, kind) => {
-    const all = { ...(s.jupyterKinds || {}) };
-    all[c.id] = { ...(all[c.id] || {}), [dir]: kind };
-    await saveSettings({ jupyterKinds: all });
-    delete state.lectureCache[c.id];
-    rerender();
-  };
-  const lectureCount = Object.values(dirs).filter((g) => g.kind === "lecture").reduce((a, g) => a + g.notebooks.length, 0);
-  const kindsBox = h("details", { class: "nb-kinds", open: !((s.jupyterKinds || {})[c.id]) },
-    h("summary", {}, `${plural(lectureCount, "lecture notebook")} · what's in each folder`),
-    h("p", { class: "hint", style: "margin:4px 0 6px" }, "Lecture material shows up in Lectures (From JupyterHub) to learn and be quizzed on. Assignments are never quizzed; their questions only help size your study plan. CampusPilot guessed from the names; fix anything that's wrong."),
-    Object.entries(dirs).sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true })).map(([dir, g]) => h("div", { class: "nb-kind-row" },
-      h("div", { class: "nb-kind-name" }, h("b", {}, mine.reduce((d, t) => d.startsWith(t + "/") ? d.slice(t.length + 1) : d, dir)),
-        h("small", { class: "meta" }, `${plural(g.notebooks.length, "notebook")}: ${g.notebooks.slice(0, 3).map((f) => f.path.split("/").pop()).join(", ")}${g.notebooks.length > 3 ? "…" : ""}`)),
-      h("select", { "aria-label": `What's in ${dir}`, onchange: (e) => setKind(dir, e.target.value) },
-        [["lecture", "Lecture material"], ["assignment", "Assignments"], ["skip", "Skip"]].map(([v, l]) => h("option", { value: v, selected: g.kind === v }, l))))));
+  // Everything in the course's folders is listed under Lectures › JupyterHub (one folder); here: what's linked, and the export.
   const filesNow = () => filesInGroups(J.scan.files, mine);
-  const notebooksNow = () => filesNow().filter((f) => NOTEBOOKISH.test(f.path)).sort((a, b) => (b.last_modified || "").localeCompare(a.last_modified || ""));
-  const nbs = notebooksNow();
-  const ipynb = nbs.filter((f) => /\.ipynb$/i.test(f.path) && !/\.ipynb_checkpoints\//.test(f.path)).length;
-  box.append(h("div", { class: "row" }, h("div", { class: "grow meta" }, `${mine.join(", ")} · ${plural(ipynb, "notebook")}${nbs.length > ipynb ? ` · ${plural(nbs.length - ipynb, "other file")}` : ""}`),
-      h("button", { class: "btn small soft", onclick: () => { state.jupPicking = c.id; rerender(); } }, "Change")),
-    kindsBox,
+  const nbs = filesNow().filter((f) => /\.ipynb$/i.test(f.path) && !/\.ipynb_checkpoints\//.test(f.path));
+  box.append(h("div", { class: "row" }, h("div", { class: "grow meta" }, `${mine.join(", ")} · ${plural(nbs.length, "notebook")}`),
+      h("button", { class: "btn small soft", onclick: () => { state.jupPicking = c.id; rerender(); } }, "Change folders")),
+    h("p", { class: "hint", style: "margin:6px 0 8px" }, "Every notebook is listed in Lectures, in its own JupyterHub folder."),
     h("div", { class: "actions" },
-      act("Study the lectures", async () => {
-        await pullFirst();
-        delete state.lectureCache[c.id];
-        openCourse(c.id, "lectures");
-      }, { ico: "play", busyLabel: "Getting files…", attrs: { disabled: !lectureCount, title: lectureCount ? "Lecture notebooks are in Lectures › From JupyterHub" : "Mark a folder as lecture material first" } }),
-      act("Download", async () => {
+      act("See them in Lectures", async () => { await pullFirst(); delete state.lectureCache[c.id]; openCourse(c.id, "lectures"); }, { cls: "btn secondary", busyLabel: "Getting files…" }),
+      act("Export", async () => {
         await pullFirst();
         const chosen = filesNow();
-        if (!confirmSize(chosen.reduce((n, f) => n + (f.size || 0), 0), "These notebooks and files", "(Only new or changed files are zipped, so it may be smaller.)")) return;
-        const r = await send("JUPYTER_DOWNLOAD", { hub, files: chosen.map(({ path, size, last_modified }) => ({ path, size, last_modified })), onlyNew: true });
-        toast(r.zips.length ? `Saved ${plural(r.zips.length, "zip")} (${r.done} files) to Downloads › CampusPilot` : "Everything is already up to date", { ms: 8000 });
-      }, { cls: "btn secondary", ico: "download", busyLabel: "Zipping…" })),
-    h("div", { class: "row", style: "margin-top:8px" },
-      act("Get the latest course files", async () => { await pullLatest(); rerender(); }, { cls: "btn small soft block", ico: "refresh", busyLabel: "Updating…" })),
-    toggle("Get the latest course files first", "Runs your classes' “Open in Jupyter” links before downloading or studying. Your own edits are kept.", state.settings.jupyterPullFirst !== false, (v) => saveSettings({ jupyterPullFirst: v })),
-    J.links?.length ? h("div", { class: "hint" }, `${plural(J.links.length, "course link")} found. Your own edits are kept.`) : h("div", { class: "hint" }, "Save open notebooks first (Ctrl/⌘ + S); CampusPilot gets the last saved version."));
+        if (!confirmSize(chosen.reduce((n, f) => n + (f.size || 0), 0), "These notebooks and files")) return;
+        const r = await send("JUPYTER_DOWNLOAD", { hub, files: chosen.map(({ path, size, last_modified }) => ({ path, size, last_modified })), onlyNew: false });
+        toast(r.zips.length ? `Saved ${plural(r.done, "file")} as a zip in Downloads › CampusPilot` : "Nothing to export", { ms: 8000 });
+      }, { ico: "download", busyLabel: "Zipping…" })),
+    toggle("Get the latest course files first", "Runs your classes' “Open in Jupyter” links before exporting or studying. Your own edits are kept.", state.settings.jupyterPullFirst !== false, (v) => saveSettings({ jupyterPullFirst: v })));
   return box;
 }
 
@@ -789,8 +874,8 @@ async function videosSection(c, { refresh = false } = {}) {
   if (!info.folderId) { box.append(h("p", { class: "muted" }, "Which folder has this course's recordings?"), picker); return box; }
   const vids = info.videos || [];
   state.videoShow ??= 8;
-  // Playback speed, right where the videos are (it applies to lecture videos on Canvas and your video site).
-  box.append(h("div", { class: "vid-speed" }, speedControl({ compact: true })));
+  // Playback speed, right where the videos are (when Home › Video speed control is on).
+  if (state.settings.videoSpeedOn === true) box.append(h("div", { class: "vid-speed" }, speedControl({ compact: true })));
   box.append(h("div", { class: "row" }, h("small", { class: "grow muted" }, info.folderName),
       h("button", { class: "btn small soft", onclick: () => { state.pickVideoFolder = c.id; rerender(); } }, "Change")),
     state.pickVideoFolder === c.id ? picker : "",
@@ -946,11 +1031,11 @@ async function gradescopeCard(c, { refresh = false } = {}) {
     state.gsPicking === c.id ? picker() : "",
     h("div", { class: "gs-list" }, list.slice(0, 12).map((a) => h("div", { class: "gs-row" },
       h("span", { class: "grow" }, a.name), h("small", { class: a.submissionPath ? "" : "muted" }, a.score || a.status),
-      lostPoints(a) ? h("button", { class: "btn tiny soft", title: "Your AI reads the graded copy and quizzes you on what lost points",
+      lostPoints(a) ? h("button", { class: "btn tiny soft", title: "Practice on what lost points, from the graded copy",
         onclick: run(() => learnFromGraded(c, [a])) }, "Learn from it") : null))),
     lost.length > 1 ? h("button", { class: "sheet-tile", style: "margin-top:8px", onclick: run(() => learnFromGraded(c, lost.slice(0, 4))) },
       h("span", { class: "ico-wrap" }, icon("target", 18)), h("span", { class: "grow" }, h("b", {}, "Practice where I lost points"),
-        h("small", {}, `Your AI reads ${lost.length > 4 ? "your 4 most recent" : `all ${lost.length}`} graded copies with deductions and quizzes you on those ideas`)), icon("chevron", 16)) : "",
+        h("small", {}, `Practice from ${lost.length > 4 ? "your 4 most recent" : `all ${lost.length}`} graded copies with deductions`)), icon("chevron", 16)) : "",
     list.length > 12 ? h("div", { class: "hint" }, `+${list.length - 12} more`) : "",
     h("div", { class: "actions" },
       act("Download graded work", async () => {
@@ -977,7 +1062,7 @@ export async function makeProjectPack(courseIds, { onlyNew = true } = {}) {
       const entries = g.items.map((x) => {
         if (x.error) return { title: x.lecture.title, error: x.error };
         const d = x.doc;
-        if (d.kind === "file") { files.push({ path: `${mdir}/${safeFile(d.file.name)}`, url: d.file.url, key: `pf:${course.id}:${d.file.id}`, version: d.version }); return { doc: d, attachName: safeFile(d.file.name) }; }
+        if (d.kind === "file" && /^https?:/.test(d.file.url || "")) { files.push({ path: `${mdir}/${safeFile(d.file.name)}`, url: d.file.url, key: `pf:${course.id}:${d.file.id}`, version: d.version }); return { doc: d, attachName: safeFile(d.file.name) }; }
         const imageNames = (d.images || []).map((im) => { files.push({ path: `${mdir}/${safeFile(im.name)}`, url: im.url, key: `pi:${course.id}:${im.id}`, version: String(im.size) }); return safeFile(im.name); });
         return { doc: d, imageNames };
       });

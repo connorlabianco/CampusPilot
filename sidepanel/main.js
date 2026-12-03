@@ -1,5 +1,5 @@
 // CampusPilot side panel: Home · Courses · Study · Settings.
-import { h, $, state, send, TABS, go, rerender, applyA11y, sync, lecturesFor, openCourse, toast, saveSettings } from "./core.js";
+import { h, $, state, send, TABS, go, rerender, applyA11y, lecturesFor, openCourse, toast, saveSettings } from "./core.js";
 import { restorePending } from "./aiflow.js";
 import { logError } from "../lib/errlog.js";
 window.addEventListener("error", (e) => logError("panel", e.error || e.message));
@@ -14,14 +14,9 @@ import { initFocus, focusClick } from "./focus.js";
 import { openSearch } from "./search.js";
 import { enableCollapse } from "../lib/collapse.js";
 
-// Worker mode: the pinned tab that finishes a Gemini list after the panel was closed (see background.js).
-const WORKER = new URLSearchParams(location.search).has("worker");
-state.worker = WORKER;
-if (WORKER) document.documentElement.classList.add("worker");
-// Tell the background this panel is open (so it doesn't start a worker tab), and keep it awake.
+// Tell the background this panel is open, and keep the connection alive.
 let port = null;
 const connectPort = () => {
-  if (WORKER) return;
   try { port = chrome.runtime.connect({ name: "panel" }); port.onDisconnect.addListener(() => { port = null; setTimeout(connectPort, 1000); }); } catch { /* reloaded */ }
 };
 connectPort();
@@ -71,6 +66,15 @@ chrome.permissions.onAdded?.addListener((p) => {
 chrome.storage.local.onChanged.addListener((ch) => {
   if (ch.snapshot) { state.snapshot = ch.snapshot.newValue; if (state.tab === "today" && $("#runner").hidden) rerender(); }
 });
+// New practice curated in the background: drop cached questions and refresh what's on screen (not mid-round,
+// not with a sheet open, and at most every few seconds).
+let curatedTimer = null;
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.type !== "CURATED") return;
+  state.bank = null;
+  clearTimeout(curatedTimer);
+  curatedTimer = setTimeout(() => { if ($("#runner").hidden && !$("#sheet").open && (state.tab === "practice" || state.tab === "courses" || state.tab === "today")) rerender(); }, 2500);
+});
 
 // "Practice" buttons on Canvas lecture pages and module headers open the action sheet here.
 let lastQueued = 0;
@@ -81,7 +85,7 @@ async function handleQueued(q) {
   if (Date.now() - q.at > 60e3) return;
   // From the My week page: find class times with the student's AI.
   if (q.action === "classTimes") {
-    try { await (await import("./queue.js")).aiAction({ kind: "classTimes", courseIds: q.courseIds }); } catch (e) { toast(e.message, { error: true, ms: 8000 }); }
+    try { await (await import("./weekai.js")).findClassTimes(q.courseIds || null); } catch (e) { toast(e.message, { error: true, ms: 8000 }); }
     return;
   }
   openCourse(q.courseId, "lectures");
@@ -107,14 +111,18 @@ document.querySelectorAll("[data-icon]").forEach((el) => el.replaceChildren(icon
   ({ snapshot: state.snapshot = null } = await chrome.storage.local.get("snapshot"));
   state.gcal = await send("GCAL_STATUS").catch(() => ({ connected: false }));
   await restorePending();
-  await import("./queue.js").then((q) => q.restoreRun()).catch(() => {});
   state.sync = await send("SYNC_STATUS").catch(() => ({}));
   go("today");
-  if (WORKER) return startWorker();
   syncAfter(500);
-  // Look for exam dates in courses not checked recently (quietly; Today updates when done).
-  // New lectures in courses where the student uses lecture mastery join the AI list (checked a few times a day).
-  if (state.snapshot) setTimeout(() => import("./queue.js").then((q) => q.checkNewLectures()).catch(() => {}), 4000);
+  // CampusPilot's Terms of Use, once (a key from before 7.0, or from another computer): curating starts after Accept.
+  if (state.settings.aiProvider === "gemini-key" && !state.settings.termsAccepted) setTimeout(async () => {
+    const { termsOfUse } = await import("./terms.js");
+    const dlg = $("#sheet");
+    dlg.replaceChildren(h("div", { class: "sheet-in" }, termsOfUse({ onAccept: async () => { await saveSettings({ termsAccepted: Date.now() }); dlg.close(); send("CURATE_REFRESH", { force: true }).catch(() => {}); } })));
+    if (!dlg.open) dlg.showModal();
+  }, 900);
+  // Curating keeps going in the background; opening the panel is a good moment to catch up on new lectures.
+  if (state.snapshot) send("CURATE_REFRESH", { force: false }).catch(() => {});
   // A plan that's a week old, or missing new assignments, gets a fresh look from the AI (put in the AI list).
   if (state.snapshot) setTimeout(() => import("./plan.js").then((m) => m.checkPlan()).catch(() => {}), 6000);
   if (state.snapshot) send("EXAMS_STALE").then((r) => { if (r?.checked && state.tab === "today" && $("#runner").hidden) rerender(); }).catch(() => {});
@@ -135,23 +143,3 @@ document.querySelectorAll("[data-icon]").forEach((el) => el.replaceChildren(icon
   document.addEventListener("pointerdown", recover, true);
 }
 
-// ---------- worker mode ----------
-// Shows what's being done (the progress bar) and why the tab is open; closes itself when the list is finished, or
-// when what's left needs the student (a request for their own AI's website).
-function startWorker() {
-  const info = h("div", { class: "card worker-info" },
-    h("b", {}, "CampusPilot is finishing your list"),
-    h("p", { class: "muted" }, "You closed CampusPilot while Gemini was still setting things up, so it carries on here. You can keep browsing; this tab closes by itself when it's done. Opening CampusPilot takes over from here."),
-    h("button", { class: "btn small soft", onclick: async () => { (await import("./queue.js")).stopQueue(); (await import("./aiflow.js")).cancelPending(); closeSelf(); } }, "Stop and close"));
-  $("#banner").before(info);
-  const closeSelf = async () => { const t = await chrome.tabs.getCurrent().catch(() => null); if (t) chrome.tabs.remove(t.id); else window.close(); };
-  let idle = 0;
-  setInterval(() => {
-    const p = state.pending, run = state.queueRun;
-    const label = $("#wait-progress .wait-label")?.textContent || "";
-    document.title = p ? `CampusPilot · ${run && run.total > 1 ? `Step ${run.done + 1} of ${run.total} · ` : ""}${label}` : "CampusPilot";
-    if (p && !p.direct) return closeSelf(); // needs the student's own AI: nothing to do here
-    idle = !p && !run ? idle + 1 : 0;
-    if (idle >= 4) closeSelf(); // finished (or nothing to do) for a few seconds
-  }, 1500);
-}

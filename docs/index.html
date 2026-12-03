@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CampusPilot: study smarter from your Canvas courses</title>
-<meta name="description" content="CampusPilot is a free Chrome extension that turns your Canvas courses into practice quizzes, study plans and exam prep, with the AI you already use.">
+<title>CampusPilot: practice tests, flashcards and a planner for Canvas</title>
+<meta name="description" content="CampusPilot is a free Chrome extension for Canvas: practice tests and flashcards from your own lectures, exam prep, what's due, a study schedule around your classes, what-if grades and search.">
 <link rel="icon" href="assets/icon.png">
 <style>
   :root { --bg: #f8f6f1; --card: #ffffff; --ink: #1c1f24; --muted: #59626e; --line: #e4e0d8; --accent: #2f6fed; --accent-ink: #fff; --soft: #eef3ff; }
@@ -31,6 +31,7 @@
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 22px; }
   .card h3 { margin: 0 0 6px; font-size: 1.08em; }
   .card p { margin: 0; color: var(--muted); font-size: .96em; }
+  .card.why { margin-top: 24px; border-color: var(--accent); }
   figure { margin: 0; }
   figure img { display: block; width: 100%; height: auto; border-radius: 14px; border: 1px solid var(--line); background: var(--card); }
   figcaption { color: var(--muted); font-size: .93em; margin-top: 10px; }
@@ -59,45 +60,40 @@
   <div class="hero">
     <div>
       <h1>Your Canvas courses, turned into a study coach.</h1>
-      <p class="lead">CampusPilot builds your week around your classes, turns every lecture into a checklist you master one short part at a time, and plans what to study each day before your deadlines. It works with the AI you already use.</p>
+      <p class="lead">Practice from your lectures, exam prep, what's due, a study schedule, what-if grades and search, right next to Canvas. CampusPilot already has your lectures, so there's nothing to upload.</p>
       <a class="cta" href="https://chromewebstore.google.com/detail/fimfldjklciihkiipnncdgkbegkkcdim">Add to Chrome, it's free</a>
-      <span class="sub">No account, no API key, no subscription.</span>
+      <span class="sub">Free. No CampusPilot account.</span>
     </div>
-    <img class="panel" src="assets/site-today.png" alt="CampusPilot's Home view: what's due, today's study plan and today's classes">
+    <img class="panel" src="assets/site-today.png" alt="CampusPilot's Home: study now, today's plan and classes, and what's due next">
   </div>
 
   <section id="features">
     <h2>Everything a semester needs, in one panel</h2>
     <p style="color:var(--muted);margin:0">CampusPilot sits next to Canvas and reads your own courses with your normal Canvas login.</p>
+    <div class="card why"><h3>Why not just ask a chatbot?</h3><p>It already has every lecture, so there's nothing to upload. It remembers what you got wrong and brings it back until you've got it. It knows when your exams are, and plans around them. And every question points to the exact slide it came from.</p></div>
     <div class="grid">
-      <div class="card"><h3>Your week at a glance</h3><p>Every deadline across your courses, what changed since you last looked, and exam dates found in your syllabus and announcements.</p></div>
-      <div class="card"><h3>Lecture mastery</h3><p>Your AI reads each lecture once and lists everything to learn, slide by slide. CampusPilot checks nothing was skipped, then you learn it in short parts.</p></div>
-      <div class="card"><h3>Questions that teach</h3><p>Multiple choice with reasons, matching, ordering, calculations with fresh numbers, step-by-step problems and explain-it-yourself, all graded inside CampusPilot. Each one links to its slide.</p></div>
-      <div class="card"><h3>My week</h3><p>Your class times, read from your syllabi with your own section, plus the study time you mark. On Canvas's calendar, as a calendar file, or kept in Google Calendar.</p></div>
-      <div class="card"><h3>A study plan that keeps up</h3><p>Pick what you're studying for. Your AI sizes each assignment from its files, CampusPilot fits the work into your study time, and anything you miss moves.</p></div>
-      <div class="card"><h3>One list for your AI</h3><p>Every request waiting for your AI in one place. You press Send; CampusPilot picks up each answer and starts the next.</p></div>
-      <div class="card"><h3>JupyterHub notebooks</h3><p>Lecture notebooks become lectures you can master, with their outputs, plots and data. Homework notebooks help size your plan.</p></div>
-      <div class="card"><h3>Learn from graded work</h3><p>Connect Gradescope (straight from Canvas's menu) and practice exactly where you lost points.</p></div>
-      <div class="card"><h3>Take it with you</h3><p>Export whole courses as one zip, with their Gradescope and JupyterHub work, or export your study data in a form any AI can read.</p></div>
-      <div class="card"><h3>Canvas, your way</h3><p>Real dark themes and Liquid Glass that keep photos and course colors true, a due-soon list on the dashboard, and lecture videos up to 16x.</p></div>
-      <div class="card"><h3>Focus timer</h3><p>Start with just 5 minutes, or 25+5 and 50+10 rounds. It keeps running with the panel closed and tracks your week.</p></div>
-      <div class="card"><h3>Search everything</h3><p>Slides by page, recordings by the minute, assignments, announcements and syllabi, searched on your own computer.</p></div>
+      <div class="card"><h3>Practice from your lectures</h3><p>Every lecture is curated into short rounds of practice, flashcards and a review sheet, in the background. Answer keys are checked against the lecture before you see them, and missed ideas come back on later days.</p></div>
+      <div class="card"><h3>Exam prep</h3><p>One card per exam with how ready you are. Practice exams shaped like your course's own, exam-style problems with step-by-step help, and one button for your weak spots.</p></div>
+      <div class="card"><h3>What's due</h3><p>Everything due across your courses, with new and moved due dates marked, and an exam countdown. Work turned in on Gradescope counts too.</p></div>
+      <div class="card"><h3>Study schedule</h3><p>Your class times from your syllabus, with your own section and office hours. Mark when you're free, and your plan fills that time, deadlines first. On Canvas's calendar and Google Calendar too.</p></div>
+      <div class="card"><h3>Grades</h3><p>A what-if calculator with the weights from Canvas or your syllabus.</p></div>
+      <div class="card"><h3>Search and connections</h3><p>Slides by page, recordings by the minute, assignments, announcements and syllabi. JupyterHub notebooks, video speed up to 16x, and whole-course exports.</p></div>
     </div>
     <figure class="wide">
-      <img src="assets/site-week.png" alt="My week: classes, the student's section and lab, study time, planned study sessions and deadlines on one weekly calendar" loading="lazy">
-      <figcaption><b>My week.</b> Classes from your syllabi, your own section and lab, the study time you mark, and your study plan filled in around them.</figcaption>
+      <img src="assets/site-week.png" alt="Study schedule: classes, the student's section and lab, study time, planned study sessions and deadlines on one weekly calendar" loading="lazy">
+      <figcaption><b>Study schedule.</b> Classes from your syllabus, your own section and lab, the study time you mark, and your plan filled in around them.</figcaption>
     </figure>
     <div class="trio">
-      <figure><img src="assets/site-lecture.png" alt="A lecture's mastery: the checklist split into parts, assessments and study tools" loading="lazy"><figcaption><b>Lecture mastery.</b> Short parts, each with its own questions, then assessments when you're ready.</figcaption></figure>
-      <figure><img src="assets/site-question.png" alt="A step-by-step statistics problem with math, answered correctly" loading="lazy"><figcaption><b>Step by step.</b> Real math, fresh numbers each time, and a worked example when you want one.</figcaption></figure>
-      <figure><img src="assets/site-question2.png" alt="A multiple-choice question with the reason the right answer is right" loading="lazy"><figcaption><b>Know why.</b> Every answer comes with the reason, and the slide it's from is one click away.</figcaption></figure>
+      <figure><img src="assets/site-lecture.png" alt="A lecture's practice: progress, Learn, Flashcards and Test, and everything it teaches slide by slide" loading="lazy"><figcaption><b>Every lecture.</b> Everything it teaches, slide by slide, learned in short rounds.</figcaption></figure>
+      <figure><img src="assets/site-question.png" alt="A multiple-choice question answered correctly, with the reason and the slide it came from" loading="lazy"><figcaption><b>Know why.</b> Every answer comes with the reason, and the slide it's from is one click away.</figcaption></figure>
+      <figure><img src="assets/site-study.png" alt="The Study tab: lectures in progress and exam prep with how ready you are" loading="lazy"><figcaption><b>Exam prep.</b> How ready you are for each exam, and a practice exam one tap away.</figcaption></figure>
     </div>
   </section>
 
   <section id="privacy">
     <h2>Private and honest by design</h2>
     <div class="promise">
-      <div><b>No CampusPilot server</b><span>Your data stays in your browser, plus an optional private sync folder in your own Google Drive.</span></div>
+      <div><b>No CampusPilot server</b><span>Your data stays in your browser, plus an optional private sync folder in your own Google Drive. Practice is written by Google's Gemini, with a free key in your own Google account.</span></div>
       <div><b>Read-only on Canvas</b><span>It never submits anything, and never opens quizzes, tests or locked items.</span></div>
       <div><b>Built for learning</b><span>It helps you understand the material. It won't do graded work for you.</span></div>
     </div>
@@ -106,16 +102,17 @@
 
   <section id="google">
     <h2>Why CampusPilot asks for Google access</h2>
-    <p>Signing in with Google is optional. CampusPilot works without it. If you sign in, it asks only for what these two features need:</p>
+    <p>Signing in with Google is optional. CampusPilot works without it. If you sign in, it asks only for what these features need:</p>
     <div class="promise">
       <div><b>Sync between your computers</b><span>Google Drive app data (<code>drive.appdata</code>): CampusPilot saves one sync file in a private Drive folder that only CampusPilot can open. It can't see your other Drive files.</span></div>
       <div><b>Your study schedule in Google Calendar</b><span>Google Calendar events (<code>calendar.events</code>), only if you turn Calendar on: CampusPilot adds, updates and removes its own events (deadlines, class times and planned study time). It doesn't read or change your other events.</span></div>
+      <div><b>Turning on practice, if Google's key page doesn't work for you</b><span>Google Cloud (<code>cloud-platform</code>), only if you choose “Try another way” during setup: used once to make a free Gemini API key in your own Google account (a project named “CampusPilot” and a key limited to the Gemini API). The access is handed back right after; CampusPilot looks at nothing else there.</span></div>
     </div>
     <p style="margin-top:20px">Google data is never sold, used for ads, used to train AI or shared. You can disconnect at any time in CampusPilot's Settings or at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>. Details are in the <a href="privacy.html">privacy policy</a>.</p>
   </section>
 
   <footer>
-    <span>CampusPilot is an independent project, not affiliated with Instructure, Gradescope, Panopto or any AI provider.</span>
+    <span>CampusPilot is an independent project, not affiliated with Instructure, Google, Gradescope, Jupyter or Panopto.</span>
     <a href="privacy.html">Privacy</a><a href="support.html">Support</a><a href="changelog.html">What's new</a><a href="https://github.com/connorlabianco/CampusPilot">Source on GitHub</a>
   </footer>
 </div>

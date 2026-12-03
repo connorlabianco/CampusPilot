@@ -25,3 +25,5 @@ canvas { max-width: min(1100px, 100%); height: auto; background: #fff; border-ra
 .nb-body img { max-width: 100%; display: block; margin: 6px 0; background: #fff; }
 .nb-body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .nb-h { font-weight: 800; font-size: 1.05em; margin: 2px 0 4px; }
+.fail { display: grid; gap: 12px; justify-items: start; padding: 24px; }
+.loading { padding: 24px; }

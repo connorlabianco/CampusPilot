@@ -1,0 +1,32 @@
+/* The review sheet: one lecture's ideas, rules and key terms on one page. Reads well on screen and on paper. */
+:root { --lock: #1d5fe0; --lock-bg: #e8f0ff; --key: #fff6dc; --key-line: #e9c869; }
+@media (prefers-color-scheme: dark) { :root { --lock: #7fb2ff; --lock-bg: #17284a; --key: #2e2816; --key-line: #6b5a24; } }
+body.review main { display: block !important; width: 100%; box-sizing: border-box; max-width: 980px; margin: 0 auto; padding: 18px 18px 48px; }
+.only { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; font-size: .9em; cursor: pointer; white-space: nowrap; }
+.rv-intro { color: var(--muted); margin: 0 0 14px; }
+.rv-sec { width: 100%; margin: 0 0 18px; break-inside: avoid-page; }
+.rv-sec > h2 { font-size: 1.02em; margin: 0 0 8px; padding-bottom: 5px; border-bottom: 2px solid var(--line); display: flex; align-items: baseline; gap: 8px; }
+.rv-sec > h2 small { font-weight: 600; color: var(--muted); font-size: .8em; }
+.rv-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.rv-item { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; break-inside: avoid; }
+.rv-item > b { display: block; line-height: 1.35; }
+.rv-item .rv-meta { display: flex; gap: 8px; align-items: center; margin-top: 4px; font-size: .8em; color: var(--muted); }
+.rv-item a { color: var(--accent); text-decoration: none; font-weight: 700; } .rv-item a:hover { text-decoration: underline; }
+.rv-lock { color: var(--lock); font-weight: 800; display: inline-flex; align-items: center; gap: 3px; }
+.rv-rules { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 5px; }
+.rv-rules li { padding: 5px 9px; border-radius: 8px; background: color-mix(in srgb, var(--line) 35%, transparent); line-height: 1.4; font-size: .93em; }
+.rv-rules li.key { background: var(--key); box-shadow: inset 3px 0 0 var(--key-line); }
+.rv-rules li.key::before { content: "Key rule  "; font-size: .72em; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); white-space: pre; }
+.rv-rules .cue { display: block; font-size: .86em; color: var(--muted); margin-bottom: 1px; }
+.rv-terms { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 0 22px; margin: 0; }
+.rv-terms div { padding: 7px 0; border-bottom: 1px solid var(--line); break-inside: avoid; }
+.rv-terms dt { font-weight: 800; } .rv-terms dd { margin: 1px 0 0; line-height: 1.4; }
+body.crux-only .rv-item:not(.has-key), body.crux-only .rv-rules li:not(.key), body.crux-only .rv-termsec { display: none; }
+.rv-empty { text-align: center; color: var(--muted); padding: 40px 0; }
+@media print {
+  :root { --bg: #fff; --card: #fff; --ink: #000; --muted: #444; --line: #bbb; --lock: #1d5fe0; --key: #fff6dc; --key-line: #e9c869; }
+  header { position: static; border: 0; padding: 0 0 8px; } header .btn, header .only, .rv-item a { display: none; }
+  body { font-size: 11pt; } body.review main { padding: 0; max-width: none; }
+  .rv-items, .rv-terms { grid-template-columns: 1fr 1fr; gap: 6px 14px; } .rv-item { border-color: #bbb; padding: 6px 9px; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}

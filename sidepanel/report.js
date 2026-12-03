@@ -14,21 +14,39 @@ async function post(path, body) {
   return j;
 }
 
-// Settings without anything personal: on/off switches and choices kept, everything else only says it's set.
-const SAFE_TEXT = new Set(["aiProvider", "theme", "quizDifficulty", "textSize", "lookTheme"]);
-function safeSettings(s = {}) {
+export const WHERE = [["canvas", "On a Canvas page"], ["panel", "In the CampusPilot panel"], ["practice", "While practicing"], ["viewer", "In the slide viewer"], ["week", "On the Study schedule"], ["other", "Somewhere else"]];
+
+// Settings without anything personal, and only the ones that matter where the problem happened.
+const SAFE_TEXT = new Set(["aiProvider", "theme", "quizDifficulty", "textSize"]);
+const FOR_WHERE = {
+  canvas: /^(look|darkMode|dashTodo|replaceTodo|replaceFeedback|hideDone|lectureButtons|cardBadges|onlyFavorites|daysAhead|videoSpeed\w*|calOverlay\w*|highContrast|reduceMotion|readableFont)$/,
+  panel: /^(aiProvider|aiAutofill|aiClipboard|autoSets|quizCount|quizDifficulty|showHelp|onlyFavorites|daysAhead|textSize|highContrast|reduceMotion|readableFont|conn|connFound|lectureShow|hiddenCourses)$/,
+  practice: /^(aiProvider|autoSets|quizCount|quizDifficulty|masteryLevel|textSize|reduceMotion)$/,
+  viewer: /^(textSize|highContrast|look)$/,
+  week: /^(daysAhead|onlyFavorites|hiddenCourses|calOverlay\w*|gcal\w*)$/,
+};
+FOR_WHERE.other = new RegExp(`${FOR_WHERE.panel.source}|${FOR_WHERE.canvas.source}`);
+const plain = (k, v) => {
+  if (/token|key|secret|password|email|url|link|path|note|name$/i.test(k)) return v ? "(set)" : "(empty)";
+  if (typeof v === "boolean" || typeof v === "number") return v;
+  if (typeof v === "string") return SAFE_TEXT.has(k) || /^#?[\w-]{1,24}$/.test(v) ? v.slice(0, 40) : v ? "(set)" : "(empty)";
+  if (Array.isArray(v)) return `(${v.length} items)`;
+  if (v && typeof v === "object") return `(${Object.keys(v).length} entries)`;
+  return null;
+};
+function safeSettings(s = {}, where = "panel") {
+  const want = FOR_WHERE[where] || FOR_WHERE.panel;
   const out = {};
   for (const [k, v] of Object.entries(s)) {
-    if (/token|key|secret|password|email|name|url|link|path|note/i.test(k)) { out[k] = v ? "(set)" : "(empty)"; continue; }
-    if (typeof v === "boolean" || typeof v === "number") out[k] = v;
-    else if (typeof v === "string") out[k] = SAFE_TEXT.has(k) ? v.slice(0, 40) : v ? "(set)" : "(empty)";
-    else if (Array.isArray(v)) out[k] = `(${v.length} items)`;
-    else if (v && typeof v === "object") out[k] = `(${Object.keys(v).length} entries)`;
+    if (!want.test(k)) continue;
+    // the Canvas look is choices only (theme, colors, card style, font): shown in full, since it's often the answer
+    if (k === "look" && v && typeof v === "object") { out.look = Object.fromEntries(Object.entries(v).map(([a, b]) => [a, plain(a, b)])); continue; }
+    out[k] = plain(k, v);
   }
   return out;
 }
 // What's on screen, as text: course names become "Course A", "Course B"…, and every number and email is hidden
-// (so no grades, points or IDs).
+// (so no grades, points or IDs). Version numbers ("6.5.1") stay.
 function screenText() {
   const courses = visibleSnapshot()?.courses || [];
   const panel = document.querySelector("section[role=tabpanel]:not([hidden])");
@@ -38,30 +56,36 @@ function screenText() {
   courses.forEach((c, i) => {
     for (const n of [c.name, c.code, c.course_code].filter((x) => x && x.length > 2)) t = t.split(n).join(`Course ${String.fromCharCode(65 + (i % 26))}`);
   });
-  return t.replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]").replace(/\d/g, "#").slice(0, 3000);
+  t = t.replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]");
+  return t.split(/(\b\d+\.\d+\.\d+\b)/).map((part, i) => (i % 2 ? part : part.replace(/\d/g, "#"))).join("").slice(0, 3000);
 }
 
 /** The technical details a report carries when "Include technical details" is on. */
-export async function snapshot() {
+export async function snapshot({ where = "panel", canvas = null, offTest = null } = {}) {
   const m = chrome.runtime.getManifest();
-  const st = await chrome.storage.local.get(["checklists", "aiQueue", "aiKey", "syncAccount", "connScan", "errLog"]);
+  const st = await chrome.storage.local.get(["checklists", "aiKey", "syncAccount"]);
   const ua = navigator.userAgentData;
   const s = state.settings || {};
-  let usage = null;
-  if (st.aiKey) usage = await (await import("../lib/gemini.js")).usageToday().catch(() => null);
-  return {
+  const errors = (await recentErrors()).filter((e) => Date.now() - e.at < 3 * 864e5).slice(-15)
+    .map((e) => ({ where: e.where, msg: scrub(e.msg), stack: scrub(e.stack), ago: `${Math.max(1, Math.round((Date.now() - e.at) / 60e3))} min ago` }));
+  const base = {
+    where,
     version: m.version,
     browser: ua ? `${ua.brands?.filter((b) => !/not/i.test(b.brand)).map((b) => `${b.brand} ${b.version}`).join(", ")} · ${ua.platform}${ua.mobile ? " (mobile)" : ""}` : navigator.userAgent.slice(0, 160),
     language: navigator.language,
-    screen: { tab: state.tab, width: innerWidth, dark: matchMedia("(prefers-color-scheme: dark)").matches },
-    canvas: s.canvasUrl ? (/instructure\.com/i.test(s.canvasUrl) ? "instructure.com address" : "school's own address") : "not connected",
-    courses: visibleSnapshot()?.courses?.length || 0,
-    ai: { provider: ai().id, gemini: !!st.aiKey, usage, pending: state.pending?.kind || state.pending?.expect || null, listRunning: !!state.queueRun, listLength: (st.aiQueue || []).length },
-    studySets: Object.keys(st.checklists || {}).length,
-    sync: !!st.syncAccount,
-    connections: Object.fromEntries(["gradescope", "jupyter"].map((k) => [k, Object.values(st.connScan || {}).filter((x) => x?.[k]).length])),
-    settings: safeSettings(s),
-    errors: (await recentErrors()).slice(-20).map((e) => ({ where: e.where, msg: scrub(e.msg), stack: scrub(e.stack), at: new Date(e.at).toISOString() })),
+    darkSystem: matchMedia("(prefers-color-scheme: dark)").matches,
+    canvasAddress: s.canvasUrl ? (/instructure\.com/i.test(s.canvasUrl) ? "instructure.com" : "school's own address") : "not connected",
+    errors,
+    recently: (state.trail || []).map((x) => `${Math.max(0, Math.round((Date.now() - x.at) / 60e3))} min ago: ${x.what}`),
+    settings: safeSettings(s, where),
+  };
+  if (where === "canvas") return { ...base, canvasPage: canvas || { found: false }, withoutCampusPilot: offTest };
+  let usage = null;
+  if (st.aiKey) usage = await (await import("../lib/gemini.js")).usageToday().catch(() => null);
+  return {
+    ...base,
+    panel: { tab: state.tab, width: innerWidth, courses: visibleSnapshot()?.courses?.length || 0, studySets: Object.keys(st.checklists || {}).length, sync: !!st.syncAccount },
+    ai: { provider: ai().id, gemini: !!st.aiKey, usage, waitingFor: state.pending?.kind || state.pending?.expect || null, curating: await send("CURATE_SUMMARY").catch(() => null) },
     onScreen: screenText(),
   };
 }
@@ -77,13 +101,16 @@ async function shrink(file) {
   return new Promise((resolve) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.readAsDataURL(blob); });
 }
 
-/** The "Report a problem" sheet. */
-export function openReport({ kind = "bug", text = "" } = {}) {
+/** The "Report a problem" sheet. where: preset place ("panel" when opened from an error message). */
+export function openReport({ kind = "bug", text = "", where = "" } = {}) {
   const dlg = $("#sheet");
-  let picture = null, tech = true;
+  let picture = null, tech = true, canvas = null, offTest = null;
   const what = h("textarea", { rows: 5, placeholder: "What happened, and what did you expect? The more specific, the faster it gets fixed.", "aria-label": "What happened" });
   what.value = text;
-  const kindSel = h("select", { "aria-label": "What it's about" }, KINDS.map(([v, l]) => h("option", { value: v, selected: v === kind }, l)));
+  const kindSel = h("select", { "aria-label": "What it's about", onchange: () => drawWhere() }, KINDS.map(([v, l]) => h("option", { value: v, selected: v === kind }, l)));
+  const whereSel = h("select", { "aria-label": "Where it happened", onchange: () => { offTest = null; drawWhere(); } },
+    h("option", { value: "", selected: !where }, "Pick one…"), WHERE.map(([v, l]) => h("option", { value: v, selected: v === where }, l)));
+  const whereBox = h("div", { class: "rp-where" });
   const email = h("input", { type: "email", placeholder: "Your email (only if you'd like a reply)", "aria-label": "Your email, optional", autocomplete: "email" });
   const preview = h("pre", { class: "rp-preview" });
   const shotName = h("span", { class: "meta" }, "");
@@ -93,14 +120,57 @@ export function openReport({ kind = "bug", text = "" } = {}) {
   } });
   const techBox = h("input", { type: "checkbox", checked: true, onchange: (e) => { tech = e.target.checked; } });
   const sendBtn = h("button", { class: "btn block" }, "Send");
-  const body = () => ({ kind: kindSel.value, text: what.value.trim().slice(0, 5000), email: email.value.trim().slice(0, 200) || null });
+  const isBug = () => kindSel.value === "bug";
+
+  // On a Canvas page: which kind of page, and a one-reload test without CampusPilot's changes.
+  async function drawWhere() {
+    whereBox.replaceChildren();
+    if (!isBug() || whereSel.value !== "canvas") return;
+    whereBox.append(h("div", { class: "meta" }, "Looking at your Canvas tab…"));
+    canvas = await send("CANVAS_STATE").catch(() => null);
+    if (whereSel.value !== "canvas") return;
+    if (!canvas?.found) {
+      whereBox.replaceChildren(h("div", { class: "note warn" }, "No Canvas tab is open. Open the Canvas page where it happened, then come back here."),
+        h("button", { class: "btn small soft", onclick: drawWhere }, "Look again"));
+      return;
+    }
+    const pageWords = canvas.page ? `the Canvas ${canvas.page} page` : "a Canvas page";
+    const result = offTest === "fixed" ? "Without CampusPilot the page worked, so CampusPilot caused it. Thanks: that's the most useful thing to know."
+      : offTest === "same" ? "Without CampusPilot it still happened, so it's probably Canvas itself. Still worth sending."
+      : offTest === "unsure" ? "Noted: not sure whether it changed." : null;
+    whereBox.replaceChildren(
+      h("div", { class: "meta" }, `Found ${pageWords}${canvas.active ? " (the tab you're on)" : ""}. The report says which parts of Canvas and of CampusPilot were showing there, never what the page says.`),
+      result ? h("div", { class: "note" }, result) : h("div", { class: "rp-off" },
+        h("b", {}, "Quick test (optional, 20 seconds)"),
+        h("p", { class: "muted" }, "Reload that page once without CampusPilot's changes and see whether the problem goes away. It tells us right away whether CampusPilot is the cause."),
+        h("button", { class: "btn small", onclick: offTestRun }, "Try the page without CampusPilot")));
+  }
+  async function offTestRun() {
+    try { await send("CANVAS_OFF_TEST", { tabId: canvas.tabId }); } catch (e) { toast(e.message, { error: true }); return; }
+    whereBox.replaceChildren(h("div", { class: "rp-off" },
+      h("b", {}, "Look at the Canvas tab now"),
+      h("p", { class: "muted" }, "It reloaded without CampusPilot's changes (no theme, no extra lists or buttons). Is the problem still there?"),
+      h("div", { class: "actions" },
+        ...[["fixed", "It's fixed now"], ["same", "Still broken"], ["unsure", "Not sure"]].map(([v, l]) => h("button", { class: `btn small${v === "fixed" ? "" : " soft"}`, onclick: async () => {
+          offTest = v;
+          const without = await send("CANVAS_STATE").catch(() => null); // the page as it was without CampusPilot
+          if (without?.found) canvas = { ...canvas, withoutCampusPilot: { canvasParts: without.canvasParts, paused: without.paused } };
+          await send("CANVAS_OFF_END", { tabId: canvas.tabId }).catch(() => {});
+          toast("CampusPilot is back on in that tab.");
+          drawWhere();
+        } }, l)))));
+  }
+
+  const body = () => ({ kind: kindSel.value, where: whereSel.value || null, text: what.value.trim().slice(0, 5000), email: email.value.trim().slice(0, 200) || null });
+  const details = async () => (tech ? snapshot({ where: whereSel.value || "other", canvas, offTest }) : null);
   sendBtn.onclick = async () => {
     const b = body();
-    if (b.text.length < 8) { toast("Say a little about what happened first.", { error: true }); what.focus(); return; }
-    if (b.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.email)) { toast("That email doesn't look right (or leave it empty).", { error: true }); return; }
+    if (b.text.length < 8) { toast("Say a little about what happened first.", { error: true, log: false }); what.focus(); return; }
+    if (isBug() && !b.where) { toast("Pick where it happened. It's the first thing we look at.", { error: true, log: false }); whereSel.focus(); return; }
+    if (b.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.email)) { toast("That email doesn't look right (or leave it empty).", { error: true, log: false }); return; }
     sendBtn.disabled = true; sendBtn.textContent = "Sending…";
     try {
-      const r = await post("report", { ...b, details: tech ? await snapshot() : null, picture, version: chrome.runtime.getManifest().version });
+      const r = await post("report", { ...b, details: await details(), picture, version: chrome.runtime.getManifest().version });
       dlg.close();
       toast(`Thanks! Your report was sent${r.id ? ` (reference ${r.id})` : ""}.${b.email ? " You'll get a reply by email." : ""}`, { ms: 8000 });
     } catch (e) { toast(e.message || "Couldn't send. Check your internet connection and try again.", { error: true }); sendBtn.disabled = false; sendBtn.textContent = "Send"; }
@@ -109,16 +179,18 @@ export function openReport({ kind = "bug", text = "" } = {}) {
     h("div", { class: "sheet-head" }, h("div", { class: "grow" }, h("b", {}, "Report a problem or send an idea"), h("div", { class: "meta" }, "Goes to CampusPilot's developer.")),
       h("button", { class: "ghost", "aria-label": "Close", onclick: () => dlg.close() }, icon("close", 18))),
     h("label", { class: "field" }, "What it's about"), kindSel,
+    h("label", { class: "field" }, "Where did it happen?"), whereSel, whereBox,
     h("label", { class: "field" }, "What happened"), what,
     h("div", { class: "row", style: "gap:8px;margin-top:8px" }, h("button", { class: "btn small soft", onclick: () => fileIn.click() }, "Attach a screenshot"), shotName, fileIn),
     h("label", { class: "rp-tech" }, techBox, h("span", {}, h("b", {}, "Include technical details"), h("small", { class: "muted" },
-      "Recommended: it helps us find and fix the problem much faster. The CampusPilot version, your browser, which features are on, recent error messages, and the text of the screen you're on, with course names replaced by letters and every number hidden. Never your Canvas files or grades, passwords, keys or what you've written."))),
-    h("details", { class: "rp-see", ontoggle: async (e) => { if (e.target.open) preview.textContent = JSON.stringify({ ...body(), details: tech ? await snapshot() : null, picture: picture ? "(your screenshot)" : null }, null, 2); } },
+      "Recommended: it helps us find and fix the problem much faster. The CampusPilot version, your browser, the settings that matter where it happened, recent error messages and the last few screens you used. For a Canvas page: which parts of the page were showing. For the panel: the text of the screen, with course names replaced by letters and every number hidden. Never your Canvas files or grades, passwords, keys or what you've written."))),
+    h("details", { class: "rp-see", ontoggle: async (e) => { if (e.target.open) preview.textContent = JSON.stringify({ ...body(), details: await details(), picture: picture ? "(your screenshot)" : null }, null, 2); } },
       h("summary", {}, "See exactly what's sent"), preview),
     email,
     h("div", { class: "su-foot" }, sendBtn, h("div", { class: "hint", style: "margin-top:6px" }, "Sent only when you press Send. See the privacy policy for how reports are kept."))));
   if (!dlg.open) dlg.showModal();
-  setTimeout(() => what.focus(), 50);
+  if (where) drawWhere();
+  setTimeout(() => (where ? what : whereSel).focus(), 50);
 }
 
 // ---------- "Your courses also use…" ----------

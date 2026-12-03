@@ -51,7 +51,7 @@ views.startScope = async (scope, mode = "practice", { count, timed = false } = {
   const list = await scopeQuestions(scope);
   const n = count || (mode === "exam" ? Math.min(25, list.length) : state.settings.quizCount || 10);
   const picked = buildSession(list, { mode, count: n });
-  if (!picked.length) return toast(mode === "mistakes" ? "No mistakes to fix here. Nice." : mode === "review" ? "Nothing due here right now." : "No questions here yet. Get some from your AI first.", { ms: 5000 });
+  if (!picked.length) return toast(mode === "mistakes" ? "No mistakes to fix here. Nice." : mode === "review" ? "Nothing due here right now." : "No questions here yet. They're being curated.", { ms: 5000 });
   startSession(picked, { mode, title: scope.title || courseName(scope.courseId), timed });
 };
 
@@ -140,12 +140,12 @@ async function studyGuide(scope, mode = "review", { attach = false } = {}) {
 // Flashcards: the lecture's key terms, written by your AI as part of the checklist (never guessed from the text).
 async function flashcards(scope) {
   const { termCards, getTerms } = await import("./mastery.js");
-  const { cards, withChecklist, withTerms } = await termCards(scope);
+  let { cards, withChecklist, withTerms } = await termCards(scope);
+  if (scope.rulesOnly && cards.some((c) => c.src === "rules")) cards = cards.filter((c) => c.src === "rules"); // exam morning: just the rules
   if (!cards.length) {
     if (scope.kind === "lecture" && withChecklist && !withTerms) {
-      if (confirm("This lecture's checklist was made before key terms were included. Ask your AI for its key terms now (one short message)?"))
-        return (await import("./queue.js")).aiAction({ kind: "terms", courseId: scope.courseId, course: scope.title, lecture: scope.lectures[0] });
-      return;
+      await getTerms(scope);
+      return toast("Curating this lecture's flashcards. They're ready in a minute.", { ms: 6000 });
     }
     return toast(scope.kind === "lecture" ? "Flashcards are this lecture's key terms. Set up the lecture first." : "Flashcards are the key terms from your lecture checklists. Build a checklist for some of these lectures first.", { ms: 8000 });
   }
@@ -153,7 +153,13 @@ async function flashcards(scope) {
   state.bank = null;
   const ids = new Set(cards.map((c) => c.id));
   const list = (await allQuestions(scope.courseId)).filter((q) => ids.has(q.id));
-  startSession(buildSession(list, { mode: "cards", count: 40 }), { mode: "cards", title: `${scope.title}: key terms` });
+  // Opens to flip through, in lecture order (no grading; "Quiz me" in the window's top bar turns grading on).
+  const order = new Map(cards.map((c, i) => [c.id, i]));
+  const inOrder = [...list].sort((a, b) => order.get(a.id) - order.get(b.id));
+  const one = scope.kind === "lecture" && scope.lectures?.[0]?.key;
+  const { cardsQuizMe } = await chrome.storage.local.get("cardsQuizMe").catch(() => ({}));
+  startSession(cardsQuizMe ? buildSession(list, { mode: "cards", count: 40 }) : inOrder, { mode: "cards", browse: !cardsQuizMe, title: `${scope.title}: flashcards`,
+    sheet: one ? () => chrome.tabs.create({ url: chrome.runtime.getURL(`viewer/review.html?key=${encodeURIComponent(one)}`) }) : null });
 }
 
 async function downloadScope(scope) {
@@ -169,7 +175,7 @@ async function downloadScope(scope) {
   docs.forEach((d, i) => {
     if (d.error) return;
     const folder = `Lectures/${picked[i]?.module || scope.module || ""}`;
-    if (d.kind === "file") list.push({ url: d.file.url, name: d.file.name, size: d.file.size, course: name, folder, key: `f:${d.file.id}`, version: d.version });
+    if (d.kind === "file" && /^https?:/.test(d.file.url || "")) list.push({ url: d.file.url, name: d.file.name, size: d.file.size, course: name, folder, key: `f:${d.file.id}`, version: d.version });
     (d.images || []).forEach((im) => list.push({ url: im.url, name: im.name, size: im.size, course: name, folder, key: `pi:${scope.courseId}:${im.id}`, version: String(im.size) }));
   });
   if (!list.length) return toast("These lectures are text pages with no files. Use Study guide or Practice instead.", { ms: 6000 });
@@ -204,12 +210,11 @@ async function notebookGuide(scope) {
 // ---------- the sheet ----------
 export async function openSheet(scope) {
   const dlg = $("#sheet");
+  (await import("./core.js")).trail(`opened a ${scope.kind} sheet`);
   state.sheetScope = scope;
   const list = await scopeQuestions(scope);
   const st = scopeStats(list);
   const quizzes = await quizzesForScope(scope);
-  const p = ai();
-  const aiName = p.url ? p.name : "your AI";
   const closeSheet = () => { if (!dlg.classList.contains("answer")) dlg.close(); }; // an answer opened in its place stays open
   const run = (fn) => async (e) => { const b = e.currentTarget; b.disabled = true; try { await fn(); closeSheet(); } catch (err) { toast(err.message, { error: true, ms: 8000 }); } finally { b.disabled = false; } };
   const tile = (ico, title, sub, fn, { primary = false, disabled = false } = {}) =>
@@ -247,16 +252,16 @@ export async function openSheet(scope) {
         await deleteQuiz(z.id); openSheet(scope);
       } })), quizzes.length > 6 ? h("div", { class: "hint" }, `+${quizzes.length - 6} older quizzes in Practice`) : null) : null,
       mastery ? null : (scope.kind === "module" || scope.kind === "course")
-        ? tile("spark", "Mixed test", "Pick lectures and how much each counts; questions come from your lecture mastery", () => import("./coursequiz.js").then((m) => m.openCourseQuiz(scope.courseId, { preselect: scope.lectures.map((l) => l.key) })))
-        : tile("spark", quizzes.length ? "New quiz" : "Make a quiz", `${aiName} writes ${state.settings.quizCount || 10} questions; you take it here`, () => getQuestions(scope), { primary: !quizzes.length }),
+        ? tile("timer", "Practice exam", "Pick the lectures, get an exam, see your weak spots", () => import("./coursequiz.js").then((m) => m.openCourseQuiz(scope.courseId, { preselect: scope.lectures.map((l) => l.key) })))
+        : tile("spark", quizzes.length ? "New quiz" : "Make a quiz", `${state.settings.quizCount || 10} questions, curated for you`, () => getQuestions(scope), { primary: !quizzes.length }),
       st.total > (quizzes[0]?.questionIds.length || 0) ? tile("play", "Mixed practice", st.due ? `${st.due} due for review first, from all ${st.total} questions` : `From all ${st.total} questions, weakest first`, () => views.startScope(scope, "practice")) : null,
       st.mistakes ? tile("review", `My mistakes (${st.mistakes})`, "Questions you missed, until you get each right twice in a row", () => views.startScope(scope, "mistakes", { count: 20 })) : null,
       st.total >= 5 ? tile("timer", "Exam mode", "A timed mix with answers at the end", () => views.startScope(scope, "exam", { timed: true })) : null),
     mastery ? null : topicsSec,
     mastery ? null : h("div", { class: "sheet-sec" }, h("div", { class: "sheet-label" }, "Study"),
       !isNb ? tile("cards", "Flashcards", "Key terms, from the lecture checklist", () => flashcards(scope)) : null,
-      tile("book", "Study guide", `A summary, key ideas and examples in ${aiName}`, () => mastery ? import("./mastery.js").then((m) => m.lectureChatAsk(scope, "guide")) : studyGuide(scope, "review")),
-      mastery ? tile("pen", "Ask about this lecture", `Opens a chat with ${aiName} that has this lecture, for questions in your own words`, () => import("./mastery.js").then((m) => m.lectureChatAsk(scope, "ask"))) : null),
+      tile("book", "Study guide", "A summary, key ideas and examples", () => mastery ? import("./mastery.js").then((m) => m.lectureChatAsk(scope, "guide")) : studyGuide(scope, "review")),
+      mastery ? tile("pen", "Ask about this lecture", "Ask anything about this lecture, in your own words", () => import("./mastery.js").then((m) => m.lectureChatAsk(scope, "ask"))) : null),
     !mastery && !isNb && scope.lectures?.some((l) => l.type === "File" || l.type === "Page") ? h("div", { class: "sheet-sec" }, h("div", { class: "sheet-label" }, "Files"),
       tile("download", "Download", "Slides and images as one zip in Downloads › CampusPilot", () => downloadScope(scope))) : null));
   if (!dlg.open) dlg.showModal();
@@ -272,8 +277,8 @@ export function attachOfferCard() {
   const o = state.attachOffer;
   if (!o) return null;
   return h("div", { class: "card", style: "border-color:var(--accent)" },
-    h("h3", {}, "Want the AI to see the slides too?"),
-    h("p", { class: "muted", style: "margin:0" }, `“${o.scope.title}” has ${plural(o.visualPages, "page")} with diagrams, photos or handwriting. The AI got the text but can't see those.`),
+    h("h3", {}, "Want the slide pictures included?"),
+    h("p", { class: "muted", style: "margin:0" }, `“${o.scope.title}” has ${plural(o.visualPages, "page")} with diagrams, photos or handwriting. Only their text was read so far.`),
     h("div", { class: "actions" },
       act("Send with slides", async () => { state.attachOffer = null; o.what === "quiz" ? await getQuestions(o.scope, { attach: true, focus: o.focus || [] }) : await studyGuide(o.scope, o.what, { attach: true }); }, { cls: "btn small", ico: "clip", busyLabel: "Preparing…" }),
       h("button", { class: "btn small soft", onclick: () => { state.attachOffer = null; rerender(); } }, "Text is fine")));

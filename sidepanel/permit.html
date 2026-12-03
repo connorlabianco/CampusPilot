@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CampusPilot: allow a site</title>
+<link rel="icon" href="../icons/icon32.png">
+<style>
+  :root { color-scheme: light dark; --bg: #f5f3ee; --card: #fff; --ink: #1c1b19; --muted: #6b6860; --accent: #2f6fed; --line: #e3dfd6; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #17181b; --card: #212327; --ink: #f1f1f3; --muted: #a2a4ab; --line: #34363c; } }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width: min(440px, calc(100vw - 32px)); background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 26px; text-align: center; box-sizing: border-box; }
+  img { border-radius: 12px; } h1 { font-size: 1.25em; margin: 12px 0 6px; } p { color: var(--muted); margin: 0 0 18px; }
+  button { font: inherit; font-weight: 700; border: 0; border-radius: 12px; padding: 12px 22px; background: var(--accent); color: #fff; cursor: pointer; width: 100%; }
+  button:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 50%, transparent); outline-offset: 2px; }
+  #note { margin: 14px 0 0; min-height: 1.5em; }
+</style>
+</head>
+<body>
+<main>
+  <img src="../icons/icon48.png" width="48" height="48" alt="">
+  <h1 id="title">Allow CampusPilot</h1>
+  <p id="what"></p>
+  <button id="go">Allow</button>
+  <p id="note" role="status"></p>
+</main>
+<script type="module" src="permit.js"></script>
+</body>
+</html>

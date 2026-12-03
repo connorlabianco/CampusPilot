@@ -1,8 +1,8 @@
 // Shared helpers and state for the side panel.
 import { download } from "../lib/dl.js";
-import { DEFAULT_LOOK, FONTS } from "../lib/look.js";
+import { FONTS, normalizeLook } from "../lib/look.js";
 import { icon } from "../lib/icons.js";
-import { providerOf, PROVIDERS } from "../lib/ai.js";
+import { providerOf } from "../lib/ai.js";
 
 export const $ = (s) => document.querySelector(s);
 export const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -29,10 +29,11 @@ export function send(type, payload) {
 }
 
 let toastTimer;
-export function toast(text, { error = false, ms = 5000, action = null } = {}) {
-  if (error) import("../lib/errlog.js").then((m) => m.logError("panel:message", text)).catch(() => {});
+export function toast(text, { error = false, ms = 5000, action = null, log = true } = {}) {
+  if (error && log) import("../lib/errlog.js").then((m) => m.logError("panel:message", text)).catch(() => {});
+  if (error && log) trail(`error message: ${String(text).slice(0, 40)}`);
   // Every error message offers to report it (prefilled), unless it already has its own button.
-  if (error && !action && !state.worker) action = { label: "Report", run: () => import("./report.js").then((m) => m.openReport({ kind: "bug", text: `CampusPilot said: "${text}"\n\nWhat I was doing: ` })) };
+  if (error && log && !action && !state.worker) action = { label: "Report", run: () => import("./report.js").then((m) => m.openReport({ kind: "bug", where: "panel", text: `CampusPilot said: "${text}"\n\nWhat I was doing: ` })) };
   const t = $("#toast");
   // Shown in the top layer, above any open sheet or dialog (re-shown so it's above the newest one).
   try { if (t.popover) { if (t.matches(":popover-open")) t.hidePopover(); t.showPopover(); } } catch { /* older Chrome: under dialogs */ }
@@ -112,15 +113,18 @@ export function toggle(title, sub, checked, onChange) {
   return h("label", { class: "switch" }, h("span", {}, h("b", {}, title), sub ? h("small", {}, sub) : null),
     h("input", { type: "checkbox", role: "switch", checked: !!checked, onchange: (e) => onChange(e.target.checked, e) }));
 }
-// state.aiOverride: one request sent to a website other than the usual one (Gemini's site when the key can't be used).
-export const ai = () => (state.aiOverride && PROVIDERS[state.aiOverride] ? { id: state.aiOverride, ...PROVIDERS[state.aiOverride] } : providerOf(state.settings));
+// Practice is on (the student's key is set up): ai().direct.
+export const ai = () => providerOf(state.settings);
 
 // ---------- views & navigation ----------
 export const views = {};
 export const TABS = ["today", "courses", "practice", "settings"];
 
+// The last few places the student went (for a problem report: what they were doing before they opened it).
+export function trail(what) { (state.trail ||= []).push({ at: Date.now(), what: String(what).slice(0, 60) }); if (state.trail.length > 12) state.trail.shift(); }
 export function go(tab, extra = {}) {
   Object.assign(state, extra);
+  if (state.tab !== tab) trail(`tab: ${tab}${extra.course ? " (a course)" : ""}`);
   state.tab = tab;
   TABS.forEach((t) => {
     const b = $(`#tab-${t}`), on = t === tab;
@@ -195,7 +199,7 @@ export const openCourse = (id, sub = "lectures") => go("courses", { course: id, 
 // ---------- settings / look ----------
 export function currentLook() {
   const s = state.settings;
-  const look = { ...DEFAULT_LOOK, ...(s.look || {}) };
+  const look = normalizeLook(s.look || {});
   if (!s.look && s.darkMode) look.theme = "dark";
   return look;
 }

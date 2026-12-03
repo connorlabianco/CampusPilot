@@ -21,13 +21,13 @@
 
   chrome.storage.local.get(["videoSpeed", "settings"]).then(({ videoSpeed, settings }) => {
     rate = clamp(videoSpeed || 1);
-    enabled = settings?.videoSpeedOn !== false;
+    enabled = settings?.videoSpeedOn === true;
     scan();
     applyAll(false);
   });
   chrome.storage.local.onChanged.addListener((ch) => {
     if (ch.videoSpeed) { rate = clamp(ch.videoSpeed.newValue); applyAll(true); }
-    if (ch.settings) { enabled = ch.settings.newValue?.videoSpeedOn !== false; enabled ? scan() : removeAll(); }
+    if (ch.settings) { enabled = ch.settings.newValue?.videoSpeedOn === true; enabled ? scan() : removeAll(); }
   });
   const save = (r) => { rate = clamp(r); chrome.storage.local.set({ videoSpeed: rate }).catch(() => {}); applyAll(true); };
 

@@ -8,6 +8,18 @@
   const PROTECTED = /\/quizzes(\/|$)|\/assessments?\/|quiz-lti|\/external_tools\/|lockdown|respondus|proctor/i;
   if (PROTECTED.test(location.href) || window.__studypilotEnhance) return;
   window.__studypilotEnhance = true;
+  let pausedNow = false;
+  window.__cpPaused?.then((p) => { pausedNow = p; });
+  // BetterCanvas (or similar) changed what it shows on this page (its to-do list, its colors): redraw ours to fit.
+  window.addEventListener("cp-others", () => { if (snapshot && !pausedNow) renderAll(); });
+  // What BetterCanvas already shows in the dashboard sidebar, so CampusPilot doesn't add a second copy.
+  // Its to-do list has its own announcements, so ours step aside too; if it hides Recent Feedback, so do our grades.
+  const theirs = () => { const o = window.__cpOthers || {}; return { todo: !!o.todo && !settings.todoWithOthers, noFeedback: !!o.hidesFeedback }; };
+  const sideIds = () => {
+    const t = theirs();
+    return [settings.dashTodo !== false && !t.todo ? "sp-todo" : null, settings.replaceTodo !== false && !t.todo ? "sp-ann" : null,
+      settings.replaceFeedback !== false && !t.noFeedback ? "sp-grades" : null].filter(Boolean);
+  };
 
   const DAY = 864e5;
   let settings = {}, snapshot = null, doneIds = [], seenGrades = [], colors = {};
@@ -281,11 +293,13 @@
     const side = document.querySelector("#right-side") || document.querySelector("#dashboard") || document.querySelector("#content");
     if (!side) return;
     setHidden(nativeTodo, settings.replaceTodo !== false);
-    setHidden(nativeFeedback, settings.replaceFeedback !== false);
+    setHidden(nativeFeedback, settings.replaceFeedback !== false && !theirs().noFeedback);
 
-    const todo = settings.dashTodo !== false ? todoCard() : null;
-    const ann = settings.replaceTodo !== false ? annCard() : null;
-    const grades = settings.replaceFeedback !== false ? gradesCard() : null;
+    // BetterCanvas has its own to-do list (with announcements) here: don't show a second one.
+    const want = new Set(sideIds());
+    const todo = want.has("sp-todo") ? todoCard() : null;
+    const ann = want.has("sp-ann") ? annCard() : null;
+    const grades = want.has("sp-grades") ? gradesCard() : null;
     if (todo) side.prepend(todo);
     if (ann) { if (nativeTodo?.parentElement) nativeTodo.before(ann); else (todo ? todo.after(ann) : side.prepend(ann)); }
     if (grades) { if (nativeFeedback?.parentElement) nativeFeedback.before(grades); else (ann || todo ? (ann || todo).after(grades) : side.prepend(grades)); }
@@ -411,7 +425,7 @@
       const graded = course.assignments.some((a) => a.graded) || (course.current_score ?? 0) > 0;
       const chips = h("div", { class: "sp-chips", "aria-label": "CampusPilot summary" });
       if (showGrade && course.current_score != null && graded) {
-        chips.append(h("span", { class: "sp-chip", title: "Current grade in Canvas" },
+        chips.append(h("span", { class: "sp-chip sp-chip-grade", title: "Current grade in Canvas" },
           h("span", { class: "sp-chip-dot", style: `background:${colorOf(id)}` }),
           `${Math.round(course.current_score * 10) / 10}%`, course.current_grade ? h("b", {}, ` ${course.current_grade}`) : null));
       }
@@ -495,7 +509,8 @@
         if (pending) return;
         const side = document.querySelector("#right-side");
         const needCards = !document.querySelector(".sp-chips") && document.querySelector(".ic-DashboardCard") && settings.cardBadges;
-        const needSide = side && ((isDashboard() && settings.dashTodo !== false && !document.getElementById("sp-todo"))
+        // (BetterCanvas empties the sidebar when it draws its own to-do list: put ours back where they belong.)
+        const needSide = side && ((isDashboard() && snapshot && sideIds().some((id) => !document.getElementById(id)))
           || (settings.replaceTodo !== false && nativeSection(/^to\s*do$/i) && !nativeSection(/^to\s*do$/i).dataset.spHidden)
           || (settings.replaceFeedback !== false && nativeSection(/^recent feedback$/i) && !nativeSection(/^recent feedback$/i).dataset.spHidden));
         if (needCards || needSide) { pending = true; setTimeout(() => { pending = false; renderAll(); }, 150); }
@@ -511,8 +526,9 @@
     if (ch.snapshot) snapshot = ch.snapshot.newValue;
     if (ch.doneIds) doneIds = ch.doneIds.newValue || [];
     if (ch.seenGrades) seenGrades = ch.seenGrades.newValue || [];
-    if (ch.settings || ch.snapshot || ch.doneIds || ch.seenGrades) renderAll();
+    if ((ch.settings || ch.snapshot || ch.doneIds || ch.seenGrades) && !pausedNow) renderAll();
   });
 
-  init();
+  // "Try this page without CampusPilot" (Report a problem): stay off for this one load.
+  (window.__cpPaused || Promise.resolve(false)).then((off) => { if (off) return; init().catch((e) => window.__cpLog?.(e)); });
 })();

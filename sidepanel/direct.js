@@ -1,38 +1,24 @@
-// Running AI requests inside CampusPilot: with the student's Gemini key (everything), or Chrome's built-in AI (small,
-// text-only jobs while the student uses their own AI for the rest). The reply goes through the same importReply()
-// a pasted reply does, so every feature works the same way. Anything that can't run here (limit used up, offline,
-// a job too big for the built-in AI) goes to the student's AI website the usual way.
+// Requests the student starts, run right here with their own key: the progress line, the result added by itself,
+// and plain words when something goes wrong. (Lecture practice is curated in the background: lib/curator.js.)
 import { h, $, state, toast, rerender, views, copyText, plural } from "./core.js";
 import { icon } from "../lib/icons.js";
 import { rich } from "../lib/rich.js";
 import { getKey, generate, fileParts, GeminiError } from "../lib/gemini.js";
-import { nanoAsk, nanoStatus } from "../lib/nano.js";
 import { replyProgress, redoPrompt } from "../lib/finished.js";
 
 const PENDING_KEY = "aiPending";
-// With Gemini's JSON mode the reply is plain JSON; this says which shape (the request shows it inside a code block).
+// The reply is plain JSON; this says which shape (the request shows it inside a code block).
 const JSON_ONLY = "Reply with JSON only: no code fences and nothing before or after it. Use exactly the shape the request shows inside its code block. For practice questions, reply {\"questions\":[ one object per question, in the shape shown ], \"end\": true} instead of one object per line.";
 const TAGS = { quiz: "campuspilot-quiz", checklist: "campuspilot-checklist", weights: "campuspilot-weights", schedule: "campuspilot-schedule", sizes: "campuspilot-sizes", priorities: "campuspilot-priorities" };
-// Small, text-only jobs Chrome's built-in AI may take (only when they fit what it can read at once).
-const NANO_KINDS = new Set(["schedule", "weights"]);
-
-/** Where this request runs: "gemini", "nano", or null (the student's AI website, as before). */
-export async function engineFor({ expect, files = [], chat = null }) {
-  const s = state.settings;
-  if (s.aiProvider === "gemini-key" && (await getKey())?.key) return "gemini";
-  if (s.localAi !== false && expect && NANO_KINDS.has(expect) && !files.length && !chat && (await nanoStatus()) === "available") return "nano";
-  return null;
-}
-export const engineName = (e) => (e === "nano" ? "Chrome's built-in AI" : "Gemini");
 
 let running = null; // { ctl, seq }
 let seq = 0;
 
 /**
- * Runs a request that expects a reply (questions, a checklist, a plan…). Shows the usual progress bar; the reply is
- * added by itself. Returns false when it couldn't run here (the caller then uses the AI website).
+ * Runs a request that expects a result (questions, a plan, class times…), with a slim progress line; the result is
+ * added by itself.
  */
-export async function runDirect(engine, { text, files = [], expect, meta, title }, { importReply, fallback }) {
+export async function runDirect(engine, { text, files = [], expect, meta, title }, { importReply }) {
   const my = ++seq;
   running?.ctl.abort();
   const ctl = new AbortController();
@@ -42,52 +28,25 @@ export async function runDirect(engine, { text, files = [], expect, meta, title 
   state.watch = { phase: "thinking", got: 0, total: 0 };
   await chrome.storage.local.set({ [PENDING_KEY]: state.pending });
   views.banner?.();
-  const sheet = $("#sheet"); if (sheet?.open && !sheet.classList.contains("answer")) sheet.close();
   const onText = (t) => {
     if (my !== seq) return;
     const prog = replyProgress(expect, t);
     setWatch({ ...state.watch, phase: "writing", got: prog.got, total: prog.total, note: null });
   };
-  // What's happening, in words ("3.8 Flash is busy: using 3.6 Flash instead"), and a clock, so a long lecture
-  // doesn't look stuck.
-  const onStatus = (note) => { if (my === seq) setWatch({ ...state.watch, note }); };
+  const onStatus = () => {};
   const started = Date.now();
   state.watch.started = started;
   const tick = setInterval(() => { if (my !== seq || !state.pending?.direct) return clearInterval(tick); views.paintWatch?.(); }, 1000);
   try {
     let reply;
-    if (engine === "nano") {
-      reply = await nanoAsk(text, { onText, signal: ctl.signal });
-      if (reply == null) { // too big for it after all: the usual way
-        if (my === seq) { state.pending = null; await chrome.storage.local.remove(PENDING_KEY); }
-        return false;
-      }
-    } else {
+    {
       const key = (await getKey())?.key;
       const parts = [...(await fileParts(files, key, { signal: ctl.signal })), { text }];
       let contents = [{ role: "user", parts }];
-      // Few, careful requests for what everything else builds on; quick ones for the rest.
-      // Careful (Flash) for what everything builds on; questions on Flash while plenty are left today; short text-only
-      // jobs on Gemma; the rest quick (Flash-Lite).
-      const kind = (expect === "checklist" && !meta?.termsOnly) || expect === "sizes" || expect === "priorities" ? "careful"
-        : expect === "quiz" ? "question" : (expect === "schedule" || expect === "weights") && !files.length ? "small" : "quick";
+      // Careful requests for plans, class times and exam-style material; quick ones for the rest.
+      const kind = (expect === "checklist" && !meta?.termsOnly) || expect === "sizes" || expect === "priorities" || expect === "schedule" || meta?.careful ? "careful"
+        : expect === "weights" && !files.length ? "small" : "quick";
       const json = !!TAGS[expect];
-      if (expect === "checklist" && meta?.pieces?.length > 1) {
-        // A long lecture, read in parts and joined here (lib/checklist.js › mergePieces)
-        const { pieceNote, mergePieces } = await import("../lib/checklist.js");
-        const objs = [];
-        for (const [i, r] of meta.pieces.entries()) {
-          onStatus(`Reading ${meta.unit || "slide"}s ${r[0]}–${r[1]} (part ${i + 1} of ${meta.pieces.length})`);
-          const piece = [{ role: "user", parts: [...parts.slice(0, -1), { text: text + pieceNote(r, i, meta.pieces.length, meta.unit || "slide") }] }];
-          const out = (await generate(piece, { onText: () => {}, signal: ctl.signal, kind, onStatus, json, system: JSON_ONLY })).text;
-          const m2 = out.match(/\{[\s\S]*\}/);
-          if (!m2) throw new GeminiError("other", `Part ${i + 1} of the lecture came back empty. Try again.`);
-          objs.push(JSON.parse(m2[0]));
-          if (my !== seq) return true;
-          setWatch({ ...state.watch, phase: "writing", got: objs.reduce((a, o) => a + (o.sections || []).reduce((x, s) => x + (s.items || []).length, 0), 0), total: 0, note: null });
-        }
-        reply = JSON.stringify(mergePieces(objs));
-      } else
       reply = (await generate(contents, { onText, signal: ctl.signal, kind, onStatus, json, system: json ? JSON_ONLY : null })).text;
       // Not in the right shape (rare): ask once more in the same conversation.
       if (!replyProgress(expect, wrap(expect, reply)).done) {
@@ -101,57 +60,38 @@ export async function runDirect(engine, { text, files = [], expect, meta, title 
     await importReply(wrap(expect, reply));
   } catch (e) {
     if (e.name === "AbortError" || my !== seq) return true;
-    await trouble(e, { text, files, expect, meta, title }, fallback);
+    await trouble(e);
   } finally { clearInterval(tick); if (running?.seq === my) running = null; }
   return true;
 }
 const wrap = (expect, t) => (/```/.test(t) || !TAGS[expect] ? t : `\`\`\`${TAGS[expect]}\n${t}\n\`\`\``);
 
-// Something went wrong: say what, in plain words, and offer the way that always works.
-async function trouble(e, req, fallback) {
+// Something went wrong: say what, in plain words. The request is kept, so "Try again" sends it again.
+async function trouble(e) {
   const k = e instanceof GeminiError ? e.kind : "other";
-  state.watch = { phase: "failed", got: 0, total: 0, why: e.message, kind: k };
+  const why = { limit: `Today's usage is used up. It resets at ${await resetAt()}.`, offline: "You seem to be offline.", busy: "Google's servers are busy right now.", cut: "It stopped before it finished.",
+    key: "Your Google connection needs to be set up again.", region: "Google doesn't offer this where you are.", disabled: "Your Google connection isn't finished yet.", blocked: "Google wouldn't answer this one." }[k] || e.message;
+  state.watch = { phase: "failed", got: 0, total: 0, why, kind: k };
   views.banner?.();
-  if (k === "key") {
+  if (k === "key" || k === "disabled") {
     const { openAiSetup } = await import("./aisetup.js");
-    toast(`${e.message} Set it up again (it takes a minute), or use your AI's website.`, { error: true, ms: 12000, action: { label: "Set up again", run: () => openAiSetup({ again: true }) } });
+    toast(why, { error: true, ms: 12000, action: { label: "Reconnect", run: () => openAiSetup({ again: true }) } });
     return;
   }
-  const why = { limit: e.message, offline: "You seem to be offline.", busy: "Gemini is busy right now.", region: e.message, blocked: e.message, cut: e.message, disabled: e.message }[k] || e.message;
-  const Q = await import("./queue.js");
-  // In a running list, one failed step doesn't hold up the rest (except when the day's free requests are gone:
-  // then everything would fail, so the list pauses and keeps its place).
-  if (k !== "limit" && k !== "region" && k !== "disabled" && Q.isRunning()) {
-    state.pending = null; state.watch = null;
-    await chrome.storage.local.remove(PENDING_KEY);
-    views.banner?.();
-    if (await Q.skipFailed(k === "busy" ? "Gemini was busy" : k === "offline" ? "offline" : "")) return;
-  }
-  if (k === "limit" && Q.isRunning()) {
-    // Keep this step (first) and the rest of the list for tomorrow.
-    const j = state.queueRun?.job;
-    if (j) await Q.addJob(j, { front: true, quiet: true });
-    Q.stopQueue();
-    state.pending = null; state.watch = null;
-    await chrome.storage.local.remove(PENDING_KEY);
-    views.banner?.();
-    toast(`${why} Your list is kept under Home › For your AI: press Start there after midnight Pacific time, or send this step through Gemini's website now.`, { error: true, ms: 16000,
-      action: { label: "Use the website", run: async () => { if (j) await Q.removeJob(Q.jobKey(j)); return fallback(req); } } });
-    return;
-  }
-  toast(`${why} You can send this one through Gemini's website instead.`, { error: true, ms: 14000, action: { label: "Use the website", run: () => fallback(req) } });
+  toast(why, { error: k === "other", ms: 9000 });
 }
+const resetAt = async () => (await import("./mastery.js")).resetTime();
 
 /** Cancels whatever is running here (the banner's ×). */
 export function stopDirect() { seq++; running?.ctl.abort(); running = null; }
 /** "Try again" in the banner, and after the panel was closed while a request ran. */
-export async function rerunPending({ importReply, fallback }) {
+export async function rerunPending({ importReply }) {
   const p = state.pending;
   if (!p?.direct || !p.request) return false;
-  return runDirect(p.direct, { ...p.request, expect: p.expect, meta: p.meta, title: p.title }, { importReply, fallback });
+  return runDirect(p.direct, { ...p.request, expect: p.expect, meta: p.meta, title: p.title }, { importReply });
 }
 
-// ---------- the progress bar (shared with the website way, in aiflow.js) ----------
+// ---------- the progress line (aiflow.js draws it) ----------
 function setWatch(w) {
   const before = state.watch?.phase;
   state.watch = w;
@@ -159,18 +99,16 @@ function setWatch(w) {
   views.paintWatch?.();
 }
 const NOUN = { quiz: "question", checklist: "item", schedule: "class time", sizes: "estimate", priorities: "task" };
+const WHAT = { quiz: "Curating your questions", checklist: "Curating this lecture", schedule: "Finding your class times", sizes: "Sizing up your assignments", priorities: "Planning your week", weights: "Reading your grade weights" };
 export function directWatchText() {
-  const p = state.pending, w = state.watch || { phase: "thinking" }, name = engineName(p?.direct);
+  const p = state.pending, w = state.watch || { phase: "thinking" };
+  const what = WHAT[p?.expect] || "Working on it";
   const noun = NOUN[p?.expect];
-  const so = noun && w.got ? `${plural(w.got, noun)} so far` : "";
-  const secs = w.started ? Math.floor((Date.now() - w.started) / 1000) : 0;
-  const clock = secs >= 5 ? ` · ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}` : "";
-  const big = p?.expect === "checklist" || p?.expect === "sizes" || p?.expect === "priorities";
   switch (w.phase) {
-    case "writing": return { label: `${name} is writing${so ? `: ${so}` : "…"}${clock}`, sub: w.note || "It's added by itself when it's done. You can keep using CampusPilot.", pct: w.total ? Math.min(99, (100 * w.got) / w.total) : null };
-    case "reading": return { label: `Adding ${so ? plural(w.got, noun) : "the answer"}…`, sub: "", pct: 100 };
-    case "failed": return { label: "This request didn't finish", sub: w.why || "Something went wrong.", pct: 0, cut: true };
-    default: return { label: `${name} is reading and thinking…${clock}`, sub: w.note || (big ? "A whole lecture can take a few minutes. You can keep using CampusPilot." : "Usually under a minute. You can keep using CampusPilot."), pct: null };
+    case "writing": return { label: `${what}…`, pct: w.total ? Math.min(95, (100 * w.got) / w.total) : noun && w.got ? Math.min(90, 10 + w.got * 6) : null };
+    case "reading": return { label: `${what}…`, pct: 100 };
+    case "failed": return { label: w.why || "That didn't finish.", pct: 0, cut: true };
+    default: return { label: `${what}…`, pct: 4 };
   }
 }
 
@@ -187,7 +125,7 @@ export async function openAnswer({ text, files = [], title = "" }) {
   const ask = async (parts, shown) => {
     if (shown) bubble("me").append(shown);
     const out = bubble("ai");
-    out.append(h("span", { class: "muted" }, "Gemini is thinking…"));
+    out.append(h("span", { class: "muted" }, "Thinking…"));
     contents.push({ role: "user", parts });
     send.disabled = true; ctl = new AbortController();
     try {
@@ -198,14 +136,13 @@ export async function openAnswer({ text, files = [], title = "" }) {
       if (e.name === "AbortError") return;
       contents.pop();
       out.replaceChildren(h("span", { class: "note warn" }, e.message));
-      if (e instanceof GeminiError && e.kind !== "key") out.append(" ", h("button", { class: "linkish", onclick: () => { dlg.close(); import("./aiflow.js").then((m) => m.handToAI(text, { title, files, forceWeb: "gemini" })); } }, "Ask on Gemini's website instead"));
     } finally { send.disabled = false; input.focus(); }
   };
   const form = h("form", { class: "chat-form", onsubmit: (e) => { e.preventDefault(); const q = input.value.trim(); if (!q || send.disabled) return; input.value = ""; ask([{ text: q }], q); } }, input, send);
   input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });
   dlg.classList.add("answer");
   dlg.replaceChildren(h("div", { class: "sheet-in" },
-    h("div", { class: "sheet-head" }, h("div", { class: "grow" }, h("b", {}, title || "Gemini"), h("div", { class: "meta" }, "Answered by Gemini, right here")),
+    h("div", { class: "sheet-head" }, h("div", { class: "grow" }, h("b", {}, title || "Ask")),
       h("button", { class: "ghost", "aria-label": "Close", onclick: () => dlg.close() }, icon("close", 18))),
     log, form));
   dlg.onclick = null;

@@ -1,24 +1,27 @@
 // Lecture mastery: checklist → parts in lecture order → assessments. The AI writes everything once;
 // CampusPilot checks coverage, runs practice offline and tracks mastery per item.
-import { h, send, state, toast, plural, courseName, rerender, ai } from "./core.js";
+import { STUDY_TYPES } from "../lib/lecturekind.js";
+import { h, $, send, state, toast, plural, courseName, rerender, ai } from "./core.js";
 import { handToAI, MAX_ATTACH_BYTES } from "./aiflow.js";
 import { startSession } from "./runner.js";
 import { icon } from "../lib/icons.js";
 import { rich } from "../lib/rich.js";
 import { instantiate, fill } from "../lib/formula.js";
-import { pieceRanges, checklistPrompt, checklistFixPrompt, parseChecklist, mergeChecklist, checkCoverage, makeParts, allItems, itemLevel, lectureMastery, partPrompt, assessmentPrompt, LEVEL_LABEL, PART_MIN, recordItems, termsPrompt } from "../lib/checklist.js";
-import { QUESTION_FORMAT, parseQuestions, normalize, toRecordsV2, partSession, poolAssessment, onePerItem, pickVersions } from "../lib/qtypes.js";
+import { pieceRanges, checklistPrompt, checklistFixPrompt, parseChecklist, mergeChecklist, checkCoverage, makeParts, allItems, allRules, condense, partMinutes, partPlace, itemLevel, lectureMastery, partPrompt, assessmentPrompt, LEVEL_LABEL, PART_MIN, recordItems, termsPrompt } from "../lib/checklist.js";
+import { QUESTION_FORMAT, parseQuestions, normalize, toRecordsV2, partSession, poolAssessment, onePerItem, pickVersions, roundMinutes } from "../lib/qtypes.js";
 import { allQuestions, addQuestions, putQuestions } from "../lib/quiz.js";
 import { safeFile } from "./core.js";
-import { aiAction, addJob, getQueue, jobKey } from "./queue.js";
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+/** The blue star that marks what's locked in. */
+export { star } from "../lib/icons.js";
+import { star } from "../lib/icons.js";
 // This course's meaning of "mastered" (Quick, Solid or Deep; set on the course's Lectures tab).
 export const ruleFor = (courseId) => (state.settings.masteryLevel || {})[courseId] || "solid";
 const getCL = async () => (await chrome.storage.local.get("checklists")).checklists || {};
 const getStats = async () => (await chrome.storage.local.get("itemStats")).itemStats || {};
 const saveCL = async (key, rec) => { const all = await getCL(); all[key] = { ...rec, at: Date.now() }; await chrome.storage.local.set({ checklists: all }); return all[key]; };
-export const masteryCapable = (scope) => scope.kind === "lecture" && ["File", "Page", "Video", "Notebook"].includes(scope.lectures?.[0]?.type);
+export const masteryCapable = (scope) => scope.kind === "lecture" && [...STUDY_TYPES, "Video"].includes(scope.lectures?.[0]?.type);
 
 // ---------- the lecture itself: attach the file; text only when there is no file ----------
 async function lectureMaterial(scope) {
@@ -33,7 +36,18 @@ async function lectureMaterial(scope) {
     pageCount = a.pageCount || 0;
     text = a.text || "";
     pages = text.split(/--- (?:Page|Slide|Sheet) (\d+) ---\n/).reduce((acc, part, i, arr) => { if (i % 2 === 1) acc.push({ n: Number(part), text: arr[i + 1] || "" }); return acc; }, []);
-    if ((doc.file?.size || 0) <= MAX_ATTACH_BYTES) { const name = safeFile(doc.file.name); files.push({ url: doc.file.url, name, size: doc.file.size, id: doc.file.id, type: doc.file.type }); attached.push(name); }
+    // Gemini opens PDFs, slides, documents and pictures; Markdown, Quarto or HTML go as their text instead.
+    const opens = /^(pdf|pptx|docx|image)$/.test(a.format || doc.format || "") || /\.(pdf|pptx|docx|png|jpe?g|webp)$/i.test(doc.file?.name || "");
+    if (/^(markdown|html)$/.test(a.format || "")) unit = "slide";
+    if (opens && (doc.file?.size || 0) <= MAX_ATTACH_BYTES) { const name = safeFile(doc.file.name); files.push({ url: doc.file.url, name, size: doc.file.size, id: doc.file.id, type: doc.file.type }); attached.push(name); }
+  } else if (doc.kind === "deck") {
+    // Slides written on the hub (Quarto, Markdown, HTML): numbered like slides, their pictures attached, the text always sent.
+    unit = doc.unit === "page" ? "page" : "slide";
+    text = doc.text || "";
+    pageCount = doc.slides || 0;
+    pages = text.split(/--- (?:Page|Slide) (\d+) ---\n/).reduce((acc, part, i, arr) => { if (i % 2 === 1) acc.push({ n: Number(part), text: arr[i + 1] || "" }); return acc; }, []);
+    for (const f of doc.figures || []) files.push({ url: f.url, name: f.name, size: f.size });
+    return { doc, files, attached: [], unit, pageCount, pages, material: text.slice(0, 90000) || "_(This lecture has no readable text.)_", lecture: { key: l.key, docKey: doc.key || l.doc_key || null, title: l.title, module: l.module, type: l.type, url: doc.url || l.url || null } };
   } else if (doc.kind === "notebook") {
     // A JupyterHub notebook: cells work like slides; its plots go along as pictures; the notebook text (code,
     // outputs and a description of the data it uses) is always included, since there's no original file to attach.
@@ -54,29 +68,17 @@ async function lectureMaterial(scope) {
   return { doc, files, attached, unit, pageCount, pages, material: backup, lecture: { key: l.key, docKey: doc.key || l.doc_key || null, title: l.title, module: l.module, type: l.type, url: doc.url || l.url || null } };
 }
 
+// How many rounds are written up front, and how far ahead of the student the next ones are kept.
+const AHEAD_START = 2;
+
 // ---------- 1. the checklist ----------
+// Lectures are curated in the background (lib/curator.js). Opening one that isn't ready moves it to the front;
+// "fill in" asks for just the slides its checklist missed.
+const curate = (jobs, front = true) => send("CURATE_ADD", { jobs, front });
+const jobFor = (scope, extra) => ({ key: scope.lectures[0].key, courseId: scope.courseId, lecture: scope.lectures[0], ...extra });
 export async function buildChecklist(scope, { fix = null } = {}) {
-  const key = scope.lectures[0].key;
-  const rec = fix ? (await getCL())[key] : null; // a full rebuild starts a new chat
-  const course = courseName(scope.courseId);
-  const fresh = async () => {
-    const m = await lectureMaterial(scope);
-    const text = fix
-      ? checklistFixPrompt({ title: m.lecture.title, slides: fix.missing, terms: fix.weak || {}, unit: m.unit, attached: m.attached }) + (m.material ? `\n\n## Lecture material\n${m.material}` : "")
-      : checklistPrompt({ course, title: m.lecture.title, material: m.material, attached: m.attached, pageCount: m.pageCount, unit: m.unit });
-    return { text, files: m.files, m };
-  };
-  const meta = (m) => ({ courseId: scope.courseId, lecture: m.lecture, scopeLecture: scope.lectures[0], pageCount: m.pageCount, unit: m.unit, fix: !!fix });
-  if (fix && sameChat(rec)) {
-    const text = checklistFixPrompt({ title: rec.lecture.title, slides: fix.missing, terms: fix.weak || {}, unit: rec.unit, inChat: true });
-    return handToAI(text, { expect: "checklist", title: `${rec.lecture.title}: checklist`, chat: { url: rec.chat.url, fallback: fresh },
-      meta: { courseId: scope.courseId, lecture: rec.lecture, pageCount: rec.pageCount, unit: rec.unit, fix: true } });
-  }
-  const f = await fresh();
-  // A long lecture with Gemini running here: read in parts of about 25 slides (each covered properly), joined by
-  // CampusPilot. With an AI website it stays one request (that's what the student sends).
-  const ranges = ai().direct && !fix && (f.m.unit === "slide" || f.m.unit === "page") ? pieceRanges(f.m.pageCount) : null;
-  await handToAI(f.text, { expect: "checklist", title: `${f.m.lecture.title}: checklist`, files: f.files, meta: { ...meta(f.m), ...(ranges ? { pieces: ranges } : {}) } });
+  if (fix) return curate([jobFor(scope, { kind: "fix" })]);
+  return send("CURATE_FRONT", { courseId: scope.courseId, lecture: scope.lectures[0] });
 }
 
 // The chat this lecture's checklist came from: later requests go there (the AI already has the file and the checklist).
@@ -102,9 +104,10 @@ export async function importChecklist(text, meta) {
     toast(`${plural(parsed.terms.length, "key term")} added. They're your flashcards for this lecture.`, { ms: 7000 });
     return all[meta.lecture.key];
   }
-  if (!parsed.sections.length) throw new Error("The checklist reply had no items. Ask your AI to follow the format exactly.");
+  if (!parsed.sections.length) throw new Error("The checklist came back empty.");
   const started = !!prev && Object.keys(prev.generated || {}).length > 0;
-  const cl = meta.fix && prev ? mergeChecklist(prev.cl, parsed, { keepOrder: started }) : parsed;
+  // A new checklist is kept to 50 items at most (the closest ones are joined; nothing is dropped).
+  const cl = meta.fix && prev ? mergeChecklist(prev.cl, parsed, { keepOrder: started }) : condense(parsed);
   // Check it against CampusPilot's own reading of the lecture.
   const [doc] = await send("LIBRARY_ENSURE", { courseId: meta.courseId, lectures: [{ ...meta.lecture, key: meta.lecture.key }] }).catch(() => [null]);
   const text2 = doc?.analysis?.text || "";
@@ -115,17 +118,9 @@ export async function importChecklist(text, meta) {
   // Filling in an existing checklist: questions already made keep their items; parts are re-planned around them.
   if (meta.fix && started) rec = await regroupParts(meta.lecture.key);
   const n = allItems(cl).length;
-  const lec = meta.scopeLecture || meta.lecture;
-  let chained = 0;
-  if (!meta.fix && rec.parts[0] && ai().direct) {
-    // Gemini runs right here: make every round now, one after another, so the lecture is ready in one click.
-    const todo = rec.parts.filter((p) => !rec.generated?.[p.n]);
-    const auto = !!state.queueRun?.job?.auto && state.queueRun.job.lecture?.key === meta.lecture.key; // made by itself: its rounds are too
-    for (const p of [...todo].reverse()) if (await addJob({ kind: "part", n: p.n, courseId: meta.courseId, course: courseName(meta.courseId), lecture: lec, ...(auto ? { auto } : {}) }, { front: true, quiet: true })) chained++;
-    if (chained) setTimeout(() => import("./queue.js").then((q) => { if (!state.queueRun && !state.pending) q.startQueue(); }), 1200);
-  } else if (!meta.fix && rec.parts[0] && !rec.generated?.[1])
-    await addJob({ kind: "part", n: 1, courseId: meta.courseId, course: courseName(meta.courseId), lecture: lec }, { front: true, quiet: true });
-  if (chained) toast(`Checklist saved: ${plural(n, "item")}${coverage.ok ? "" : ` (${coverage.missing.length ? `${plural(coverage.missing.length, meta.unit)} missing; fill them in from the lecture menu` : "a few spots may be thin"})`}. Now writing the questions for all ${plural(chained, "round")}.`, { ms: 8000 });
+  const chained = 0;
+  const thin = coverage.ok ? "" : ` (${coverage.missing.length ? `${plural(coverage.missing.length, meta.unit)} missing; fill them in from the lecture menu` : "a few spots may be thin"})`;
+  if (chained) toast(`Checklist saved: ${plural(n, "idea")} to learn in ${plural(rec.parts.length, "part")}${thin}. Now writing the questions for ${chained === 1 ? "the first part" : `the first ${chained} parts`}.`, { ms: 8000 });
   else toast(coverage.ok
     ? `Checklist saved: ${plural(n, "item")} in ${plural(rec.parts.length, "part")}${coverage.contentPages ? `, all ${coverage.contentPages} content ${meta.unit}s covered` : ""}.`
     : `Checklist saved (${plural(n, "item")}). ${coverage.missing.length ? `${plural(coverage.missing.length, meta.unit)} ${coverage.missing.length === 1 ? "is" : "are"} missing` : `A few ${meta.unit}s may be thin`}; fill ${coverage.missing.length === 1 ? "it" : "them"} in from the lecture menu.`, { ms: 9000 });
@@ -172,8 +167,19 @@ export async function termCards(scope) {
   const out = [];
   for (const l of scope.lectures || []) {
     const rec = all[l.key];
-    for (const t of rec?.cl?.terms || []) out.push({ id: `term:${l.key}:${t.term.toLowerCase().replace(/\s+/g, " ").slice(0, 80)}`, type: "card", src: "terms",
+    const mine = [];
+    for (const t of rec?.cl?.terms || []) mine.push({ id: `term:${l.key}:${t.term.toLowerCase().replace(/\s+/g, " ").slice(0, 80)}`, type: "card", src: "terms",
       term: t.term, answer: t.def, prompt: t.term, slide: t.slide, courseId: scope.courseId, lectureKey: l.key, lectureTitle: rec.lecture.title, topic: rec.lecture.title });
+    // The rules that decide answers are cards too: the question on the front, the rule on the back.
+    for (const r of rec ? allRules(rec.cl) : []) {
+      if (!r.key && !r.cue) continue;
+      const front = r.cue || `A rule to remember about: ${r.itemText.length > 110 ? r.itemText.slice(0, 108) + "…" : r.itemText}`;
+      mine.push({ id: `rule:${l.key}:${r.id}`, type: "card", src: "rules", keyRule: !!r.key, term: front, answer: r.text, prompt: front, slide: r.slides?.[0] || null, items: [r.item],
+        courseId: scope.courseId, lectureKey: l.key, lectureTitle: rec.lecture.title, topic: rec.lecture.title });
+    }
+    // Key rules first (they decide answers), then terms, then the smaller rules; lecture order inside each.
+    const rank = (c) => (c.src === "rules" ? (c.keyRule ? 0 : 2) : 1);
+    out.push(...mine.sort((a, b) => rank(a) - rank(b) || (a.slide || 999) - (b.slide || 999)));
   }
   return { cards: out, withChecklist: (scope.lectures || []).filter((l) => all[l.key]).length, withTerms: (scope.lectures || []).filter((l) => all[l.key]?.cl?.terms?.length).length };
 }
@@ -211,44 +217,29 @@ async function testOut(scope, n) {
   // About half the part's items (5 to 8 questions, one per item); only the items asked about count as learned.
   const want = Math.min(8, Math.max(5, Math.ceil(part.items.length / 2)));
   const list = onePerItem(pickVersions(bank)).sort((a, b) => (lvl[a.level] ?? 1) - (lvl[b.level] ?? 1) || Math.random() - 0.5).slice(0, want);
-  if (list.length < 3) return toast("This part needs its questions first: press Make.", { error: true });
+  if (list.length < 3) return toast("This part's questions aren't written yet. Open the part to have them made.", { error: true });
   await startSession(list, { mode: "testout", title: `${rec.lecture.title} · Part ${n}: already know it?`, versions: [], onDone: async ({ results, help }) => {
     const right = results.filter((r) => r.grade === "right" && !(help || {})[r.id]).length;
     if (right < list.length) return toast(`${right} of ${list.length} right on your own; those count. Start the part to learn the rest.`, { ms: 7000 });
     // The answers themselves were recorded as you went; nothing extra is credited for items that weren't asked.
     const asked = new Set(list.flatMap((q) => q.items || []));
     const rest = part.items.filter((id) => !asked.has(id)).length;
-    toast(rest ? `Nice: ${plural(asked.size, "item")} count as ${ruleFor(scope.courseId) === "quick" ? "mastered" : "learned"}. The other ${rest} come up when you start the part.`
-      : ruleFor(scope.courseId) === "quick" ? `Part ${n} counts as mastered.` : `Part ${n} counts as learned. Its items come back on another day to be mastered.`, { ms: 8000 });
+    toast(rest ? `Nice: ${plural(asked.size, "item")} count as ${ruleFor(scope.courseId) === "quick" ? "locked in" : "practiced"}. The other ${rest} come up when you start the part.`
+      : ruleFor(scope.courseId) === "quick" ? `Part ${n} counts as locked in.` : `Part ${n} counts as practiced. It comes back on another day to lock in.`, { ms: 8000 });
   } });
 }
 
 // ---------- 2. parts ----------
-export async function generatePart(scope, n, { only = null } = {}) {
-  const key = scope.lectures[0].key;
-  const rec = (await getCL())[key];
-  if (!rec) throw new Error("Build the lecture checklist first.");
-  const part = rec.parts.find((p) => p.n === n);
-  const stats = (await getStats())[key] || {};
-  const earlierIds = rec.parts.filter((p) => p.n < n).flatMap((p) => p.items);
-  const byId = new Map(allItems(rec.cl).map((it) => [it.id, it]));
-  // Mix in earlier items that aren't mastered yet (or a few random ones).
-  const earlier = earlierIds.map((id) => byId.get(id)).filter(Boolean)
-    .sort((a, b) => (itemLevel(stats[a.id], ruleFor(scope.courseId)) === "mastered") - (itemLevel(stats[b.id], ruleFor(scope.courseId)) === "mastered") || Math.random() - 0.5).slice(0, 5);
-  const usePart = only ? { ...part, items: only } : part;
-  const base = { course: courseName(scope.courseId), title: rec.lecture.title, cl: rec.cl, part: usePart, partsTotal: rec.parts.length, earlier, format: QUESTION_FORMAT, notebook: rec.unit === "cell" };
-  // A new chat gets the file again plus the whole checklist; the checklist's own chat already has both.
-  const fresh = async () => { const m = await lectureMaterial(scope); return { text: partPrompt({ ...base, attached: m.attached, material: m.material, whole: true }), files: m.files }; };
-  const opts = { expect: "quiz", title: `${rec.lecture.title}: ${only ? `more questions (Part ${n})` : `Part ${n}`}`, meta: { v2: true, courseId: scope.courseId, lecture: rec.lecture, part: n, mode: "mastery", lectures: [rec.lecture], ...(only ? { only } : {}) } };
-  if (sameChat(rec)) return handToAI(partPrompt({ ...base, inChat: true }), { ...opts, chat: { url: rec.chat.url, fallback: fresh } });
-  const f = await fresh();
-  await handToAI(f.text, { ...opts, files: f.files });
+export async function generatePart(scope, n, { only = null, rulesOnly = null } = {}) {
+  const rec = (await getCL())[scope.lectures[0].key];
+  if (!rec) return buildChecklist(scope);
+  return curate([jobFor(scope, only ? { kind: "topup", n, only } : rulesOnly ? { kind: "rules", n, rulesOnly } : { kind: "part", n })]);
 }
 
 export async function importV2(text, meta) {
   const raw = parseQuestions(text);
   const qs = raw.map(normalize).filter(Boolean).filter(recipeSane); // fresh-number questions whose formula doesn't hold up are dropped
-  if (!qs.length) throw new Error(raw.length ? "None of the questions in that reply were complete. Ask your AI to follow the format exactly." : "CampusPilot couldn't find questions in that reply. Copy the AI's whole answer, including the block that starts with ```campuspilot-quiz.");
+  if (!qs.length) throw new Error(raw.length ? "None of the questions that came back were complete." : "The questions didn't come back in the right shape.");
   const batch = Date.now();
   const all = await getCL();
   // Multi-lecture assessments tag items like "B2.3" (lecture B, item 2.3).
@@ -277,7 +268,7 @@ export async function importV2(text, meta) {
       const tested = new Set(records.flatMap((r) => r.items));
       // Only some items asked for (filling in, or fresh questions): the rest of the part keeps what it had.
       const missing = meta.only ? (rec.generated?.[meta.part]?.missing || []).filter((id) => !tested.has(id)) : part.items.filter((id) => !tested.has(id));
-      rec.generated = { ...(rec.generated || {}), [meta.part]: { at: Date.now(), missing } };
+      rec.generated = { ...(rec.generated || {}), [meta.part]: { ...(rec.generated?.[meta.part] || {}), at: Date.now(), missing } };
       await saveCL(meta.lecture.key, rec);
       if (missing.length) note = ` ${plural(missing.length, "item")} still need questions (the reply may have been cut off); finish them from the lecture menu.`;
     }
@@ -296,7 +287,7 @@ export async function importV2(text, meta) {
 // as still needing questions). Questions with fresh numbers each time are checked by CampusPilot first (the formula
 // must work for many random numbers), then sent with one worked example. Questions the student grades themselves
 // (explain) aren't sent.
-const CHECKABLE = new Set(["mcq", "multi", "tf", "match", "order", "error", "numeric", "steps"]);
+const CHECKABLE = new Set(["mcq", "multi", "tf", "match", "order", "error", "numeric", "steps", "work"]);
 /** Does a fresh-numbers question hold up? Every {placeholder} has a number, and the formula works every time. */
 export function recipeSane(q) {
   if (!q.recipe) return true;
@@ -338,7 +329,8 @@ async function checkAnswers(qs, records, meta) {
     if (q.type === "multi") o.marked_answers = (q.answers || []).map((a) => q.options?.[a]);
     if (q.type === "tf") o.marked_answer = q.answer ? "True" : "False";
     if (q.pairs) o.marked_pairs = q.pairs;
-    if (q.steps) o.marked_order = q.steps;
+    if (q.steps && q.type !== "work") o.marked_order = q.steps;
+    if (q.type === "work") { o.marked_answer = q.answer; o.rounded_to_decimals = q.decimals; o.marked_solution = (q.steps || []).map((s, i) => `${i + 1}. ${s.work}`).join("\n"); if (q.plan) o.marked_approach = q.plan.options?.[q.plan.answer]; }
     if (q.type === "error") { o.lines = q.lines; o.marked_wrong_line = (q.lines || [])[q.wrong]; o.fix = q.fix; }
     if (q.type === "numeric" && !q.recipe?.formula) { o.marked_answer = q.answer; }
     if (q.unit) o.unit = q.unit;
@@ -380,8 +372,21 @@ export async function startPart(scope, n) {
   const earlierParts = rec.parts.filter((p) => p.n < n).map((p) => p.n);
   const list = partSession(bank, { lectureKey: key, part: n, earlierParts });
   if (!list.length) return toast("This part has no questions yet.", { error: true });
-  await startSession(list, { mode: "mastery", title: `${rec.lecture.title} · Part ${n}`, versions: bank.filter((q) => q.v === 2 && q.lectureKey === key),
-    onDone: () => { queueNextPart(scope, n).catch(() => {}); topUp(scope).catch(() => {}); } });
+  await startSession(list, { mode: "mastery", title: rec.lecture.title, versions: bank.filter((q) => q.v === 2 && q.lectureKey === key),
+    place: partPlace(rec.parts, n).label, minutes: roundMinutes(list),
+    next: nextUp(scope, rec, n),
+    onDone: () => { ensureAhead(scope, n, ai().direct ? 2 : 1).catch(() => {}); topUp(scope).catch(() => {}); } });
+  if (ai().direct) ensureAhead(scope, n, 1).catch(() => {});
+}
+// What the round summary offers next: the following part, when its questions are ready.
+function nextUp(scope, rec, n) {
+  const np = rec.parts.find((p) => p.n === n + 1);
+  // The last part: nothing new to start, so say what locks these in, and offer the flashcards meanwhile.
+  if (!np) return { kicker: "What's next", title: "Come back tomorrow to lock these in", label: "Meanwhile, flip through the key terms and rules", minutes: 0, button: "Flashcards",
+    ready: async () => true, start: async () => (await import("./sheet.js")).openFlashcards(scope) };
+  return { label: partPlace(rec.parts, np.n).label, title: np.title, minutes: partMinutes(np),
+    ready: async () => (await allQuestions(scope.courseId)).some((q) => q.v === 2 && q.lectureKey === scope.lectures[0].key && q.part === np.n),
+    start: () => startPart(scope, np.n) };
 }
 // Fresh questions before they run out: an item that isn't learned yet and has no question left you haven't seen gets
 // new ones (in different words and formats), so practice never turns into remembering answers. Gemini only (it runs
@@ -403,24 +408,21 @@ async function topUp(scope) {
   });
   const byPart = new Map();
   for (const it of low) { const p = rec.parts.find((x) => x.items.includes(it.id)); if (p) { if (!byPart.has(p.n)) byPart.set(p.n, []); byPart.get(p.n).push(it.id); } }
-  let added = 0;
-  for (const [n, only] of byPart) if (await addJob({ kind: "part", n, only, topUp: true, courseId: scope.courseId, course: courseName(scope.courseId), lecture: scope.lectures[0] }, { quiet: true })) added++;
-  if (!added) return;
+  if (!byPart.size) return;
+  await curate([...byPart].map(([n, only]) => jobFor(scope, { kind: "topup", n, only })), false);
   for (const it of low) topUpAt[`${key}|${it.id}`] = day;
   await chrome.storage.local.set({ topUpAt });
-  if (!state.queueRun && !state.pending) (await import("./queue.js")).startQueue();
 }
-// When every item of a part has been answered right at least once, the next part's questions join the AI list.
-async function queueNextPart(scope, n) {
+// The next round is written before you need it: starting a part makes sure the one after it exists, and finishing a
+// round (so this is a lecture you're really on) keeps two ahead. Written in the background (lib/curator.js).
+export async function ensureAhead(scope, n, ahead = 1) {
   const key = scope.lectures[0].key;
   const rec = (await getCL())[key];
-  const part = rec?.parts.find((p) => p.n === n), nextPart = rec?.parts.find((p) => p.n === n + 1);
-  if (!part || !nextPart || rec.generated?.[n + 1]) return;
-  const stats = (await getStats())[key] || {};
-  const rule = ruleFor(scope.courseId);
-  if (!part.items.every((id) => ["learning", "mastered"].includes(itemLevel(stats[id], rule)))) return;
-  if (await addJob({ kind: "part", n: n + 1, courseId: scope.courseId, course: courseName(scope.courseId), lecture: scope.lectures[0] }, { quiet: true }))
-    toast(`Part ${n} learned. Part ${n + 1} is in your list for ${ai().name} (Home › For your AI).`, { ms: 7000 });
+  if (!rec) return 0;
+  const bank = (await allQuestions(scope.courseId)).filter((q) => q.v === 2 && q.lectureKey === key);
+  const todo = rec.parts.filter((p) => p.n > n && p.n <= n + ahead && !rec.generated?.[p.n] && !bank.some((q) => q.part === p.n));
+  if (!todo.length) return 0;
+  return curate(todo.map((p) => jobFor(scope, { kind: "part", n: p.n })));
 }
 
 // ---------- 3. assessments ----------
@@ -430,7 +432,7 @@ export async function poolAssessmentStart(scope, { count = 15, timed = false } =
   const bank = await allQuestions(scope.courseId);
   const { recentAssess = [] } = await chrome.storage.local.get("recentAssess");
   const list = poolAssessment(bank, { lectureKeys: keys, count, avoid: new Set(recentAssess) });
-  if (list.length < 5) return toast("Not enough questions yet. Work through a few lecture parts first, or ask your AI for a fresh assessment.", { error: true, ms: 8000 });
+  if (list.length < 5) return toast("Not enough questions yet. Work through a few parts of this lecture first.", { error: true, ms: 8000 });
   await chrome.storage.local.set({ recentAssess: [...list.map((q) => q.id), ...recentAssess].slice(0, 200) });
   await startSession(list, { mode: "assessment", title: `${scope.title}: assessment`, timed });
 }
@@ -462,18 +464,63 @@ export async function freshAssessment(scope, { count = 15 } = {}) {
 }
 
 // ---------- the lecture menu section ----------
+// ---------- a lecture whose practice isn't ready yet ----------
+// One line and a real progress bar (from the background's own progress: reading the lecture, writing the first
+// round, checking it). Opening it moves the lecture to the front. When it's ready, the sheet shows the study set.
+export function curatingView(scope, { onReady = null } = {}) {
+  const key = scope.lectures[0].key;
+  const fill = h("i", { style: "width:3%" });
+  const line = h("b", {}, "Curating your practice…");
+  const sub = h("small", { class: "muted" });
+  const el = h("div", { class: "curating", role: "status", "aria-live": "polite" }, line, h("div", { class: "cur-bar", role: "progressbar", "aria-label": "Curating your practice" }, fill), sub);
+  const paint = async (st) => {
+    const p = Math.max(0.03, Math.min(1, st?.p || 0));
+    fill.style.width = `${Math.round(p * 100)}%`;
+    el.querySelector(".cur-bar").setAttribute("aria-valuenow", String(Math.round(p * 100)));
+    if (st?.stage === "failed") {
+      line.textContent = "This lecture couldn't be curated.";
+      sub.replaceChildren(h("button", { class: "linkish", onclick: () => { line.textContent = "Curating your practice…"; sub.replaceChildren(); send("CURATE_FRONT", { courseId: scope.courseId, lecture: scope.lectures[0] }).catch(() => {}); } }, "Try again"));
+      return;
+    }
+    // today's curating allowance is used up: say when it continues (rare: some is always kept for lectures you open)
+    const { curateWait = {} } = await chrome.storage.local.get("curateWait");
+    const { googleDay } = await import("../lib/gemini.js");
+    const waiting = curateWait.careful === googleDay() && (!st || st.stage === "queued");
+    sub.textContent = waiting ? `Today's curating is used up. This lecture is first in line when it resets at ${resetTime()}.` : "";
+  };
+  chrome.storage.local.get("curateStatus").then(({ curateStatus = {} }) => paint(curateStatus[key]));
+  const on = (ch, area) => {
+    if (area !== "local") return;
+    if (!el.isConnected) { chrome.storage.onChanged.removeListener(on); return; }
+    if (ch.curateStatus) {
+      const st = ch.curateStatus.newValue?.[key];
+      paint(st);
+      if (st?.stage === "ready") { chrome.storage.onChanged.removeListener(on); fill.style.width = "100%"; setTimeout(() => onReady?.(), 400); }
+    }
+  };
+  chrome.storage.onChanged.addListener(on);
+  send("CURATE_FRONT", { courseId: scope.courseId, lecture: scope.lectures[0] }).catch(() => {});
+  return el;
+}
+/** When Google's free day resets (midnight Pacific), in the student's own time. */
+export function resetTime(now = new Date()) {
+  const pt = new Date(now.toLocaleString("en-US", { timeZone: "America/Los_Angeles" }));
+  const midnight = new Date(pt); midnight.setHours(24, 0, 0, 0);
+  const at = new Date(now.getTime() + (midnight - pt));
+  return at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
 export async function masterySection(scope, { tile, run }) {
   const key = scope.lectures[0].key;
   const rec = (await getCL())[key];
-  const making = await (await import("./autosets.js")).makingNote(key, rec).catch(() => null);
-  const makingEl = making ? h("div", { class: "note making-note", role: "status" }, h("span", { class: "spin", "aria-hidden": "true" }), making) : null;
-  if (!rec) {
-    // Not set up yet: one button. Your AI reads the lecture once and lists what to learn; Learn, Flashcards and Test follow.
-    return h("div", { class: "sheet-sec set" }, makingEl,
-      h("button", { class: "btn block set-start", onclick: run(() => aiAction({ kind: "checklist", courseId: scope.courseId, course: courseName(scope.courseId), lecture: scope.lectures[0] })) }, icon("spark", 18), "Set up this lecture"),
-      h("p", { class: "hint", style: "margin:8px 0 0" }, ai().direct
-        ? "One click: Gemini reads the lecture, lists what to learn, and writes every round of questions and the flashcards, right here. Then you get Learn, Flashcards and Test."
-        : `${ai().name === "your AI" ? "Your AI" : ai().name} reads the lecture once and lists what to learn. After that you get Learn, Flashcards and Test.`),
+  if (!rec || rec.ready === false) {
+    if (!ai().direct) {
+      const { openAiSetup } = await import("./aisetup.js");
+      return h("div", { class: "sheet-sec set" },
+        h("button", { class: "btn block set-start", onclick: () => openAiSetup() }, icon("spark", 18), "Turn on practice"),
+        h("p", { class: "hint", style: "margin:8px 0 0" }, "Every lecture gets practice, flashcards and a test, curated for you."));
+    }
+    return h("div", { class: "sheet-sec set" }, curatingView(scope, { onReady: async () => { if ($("#sheet").open && state.sheetScope?.lectures?.[0]?.key === key) (await import("./sheet.js")).openSheet(scope); } }),
       h("div", { class: "set-modes off", "aria-hidden": "true" }, ["Learn", "Flashcards", "Test"].map((x, i) => h("span", { class: "mode-btn" }, icon(["play", "cards", "timer"][i], 20), h("b", {}, x)))));
   }
   if (!rec.lecture.docKey && scope.lectures[0].doc_key) { rec.lecture.docKey = scope.lectures[0].doc_key; await saveCL(key, rec); }
@@ -485,7 +532,8 @@ export async function masterySection(scope, { tile, run }) {
   const bank = (await allQuestions(scope.courseId)).filter((q) => q.v === 2 && q.lectureKey === key);
   const cov = rec.coverage || { ok: true, missing: [], weak: {} };
   const weakSlides = Object.keys(cov.weak || {}).map(Number);
-  const queued = new Set((await getQueue()).map(jobKey));
+  const { curateJobs = [] } = await chrome.storage.local.get("curateJobs");
+  const queued = new Set(curateJobs.filter((j) => j.key === key).map((j) => `${j.kind}:${j.key}:${j.n ?? ""}`));
   const nextToMake = rec.parts.find((p) => !rec.generated?.[p.n]);
   const partRow = (p) => {
     const its = p.items;
@@ -494,66 +542,129 @@ export async function masterySection(scope, { tile, run }) {
     const gen = rec.generated?.[p.n];
     const has = bank.some((q) => q.part === p.n);
     const learned = lv.every((x) => x === "learning" || x === "mastered") && mastered < its.length;
-    const status = !gen && !has ? (queued.has(`part:${key}:${p.n}`) ? "In your AI list" : p === nextToMake ? "Make next" : "Not made yet") : mastered === its.length ? "Learned"
-      : learned ? `Still learning · comes back ${rule === "deep" ? "on other days" : "another day"}${mastered ? ` (${mastered}/${its.length} learned)` : ""}`
-      : lv.some((x) => x !== "new") ? `${mastered}/${its.length} learned` : "Ready";
+    const status = !gen && !has ? (queued.has(`part:${key}:${p.n}`) ? "Curating…" : "Curated when you get here") : mastered === its.length ? "Locked in"
+      : learned ? `Practiced · comes back ${rule === "deep" ? "on other days" : "another day"} to lock in${mastered ? ` (${mastered}/${its.length} locked in)` : ""}`
+      : lv.some((x) => x !== "new") ? `${mastered}/${its.length} locked in` : "Ready";
     const range = p.slides ? ` · slides ${p.slides[0]}${p.slides[1] !== p.slides[0] ? `–${p.slides[1]}` : ""}` : "";
     return h("div", { class: "part-row" },
       h("span", { class: `part-n ${mastered === its.length ? "done" : ""}` }, mastered === its.length ? icon("check", 14) : String(p.n)),
-      h("span", { class: "grow" }, h("b", {}, p.title), h("small", {}, `${plural(its.length, "item")}${range} · ${status}`),
-        gen?.missing?.length ? h("button", { class: "linkish part-fix", onclick: run(() => aiAction({ kind: "part", n: p.n, only: gen.missing, courseId: scope.courseId, course: courseName(scope.courseId), lecture: scope.lectures[0] })) }, `Finish ${plural(gen.missing.length, "missing item")}`) : null),
-      has && lv.every((x) => x === "new") ? h("button", { class: "btn small soft", title: "A quick check on about half of this part. Every item you get right without help counts as learned; the rest come up when you start the part.", onclick: run(() => testOut(scope, p.n)) }, "I know this") : null,
+      h("span", { class: "grow" }, h("b", {}, p.title), h("small", {}, `About ${minsOf(p)} min${range} · ${status}`),
+        gen?.missing?.length ? h("button", { class: "linkish part-fix", onclick: run(() => generatePart(scope, p.n, { only: gen.missing })) }, `Finish ${plural(gen.missing.length, "missing item")}`) : null),
+      has && lv.every((x) => x === "new") ? h("button", { class: "btn small soft", title: "A quick check on about half of this part. Every idea you get right without help counts as practiced; the rest come up when you start the part.", onclick: run(() => testOut(scope, p.n)) }, "I know this") : null,
       has ? h("button", { class: "btn small", onclick: run(() => startPart(scope, p.n)) }, mastered === its.length ? "Review" : lv.some((x) => x !== "new") ? "Continue" : "Start")
-        : p === nextToMake || queued.has(`part:${key}:${p.n}`) ? h("button", { class: "btn small soft", title: "Your AI writes this part's questions (they come back here)", onclick: run(() => aiAction({ kind: "part", n: p.n, courseId: scope.courseId, course: courseName(scope.courseId), lecture: scope.lectures[0] })) }, "Make")
-        : h("button", { class: "btn small soft", disabled: true, title: "Make the earlier parts first; each one builds on the last" }, "Later"));
+        : queued.has(`part:${key}:${p.n}`) ? h("button", { class: "btn small soft", disabled: true }, "Curating…")
+        : p === nextToMake ? h("button", { class: "btn small soft", onclick: run(() => generatePart(scope, p.n)) }, "Curate now")
+        : h("button", { class: "btn small soft", disabled: true, title: "Each part builds on the one before it" }, "Later"));
   };
-  // Rebuilding lives with the checklist it rebuilds, not loose in the sheet.
-  const rebuild = h("button", { class: "linkish", style: "margin-top:6px", onclick: run(() => { if (confirm("Rebuild the checklist from scratch in a new chat? Your questions and progress stay, but parts are re-planned.")) return aiAction({ kind: "checklist", courseId: scope.courseId, course: courseName(scope.courseId), lecture: scope.lectures[0] }); }) }, "Rebuild from scratch");
   // ----- the study set: progress, three things to do (Learn, Flashcards, Test), what you'll learn, and More -----
   const lvAll = rec.cl.sections.flatMap((sec) => sec.items).map((it) => itemLevel(stats[it.id], rule));
   const nLearned = lvAll.filter((x) => x === "mastered").length, nNew = lvAll.filter((x) => x === "new").length, nLearning = lvAll.length - nLearned - nNew;
   const partDone = (p) => p.items.every((id) => itemLevel(stats[id], rule) === "mastered");
   const hasQs = (p) => bank.some((q) => q.part === p.n);
+  // from the part's real questions once they exist (a problem worked on paper takes longer than a quick check)
+  const minsOf = (p) => (hasQs(p) ? roundMinutes(partSession(bank, { lectureKey: key, part: p.n, earlierParts: [] })) : partMinutes(p));
   const cur = rec.parts.find((p) => !partDone(p)) || null; // the round Learn continues with
-  const makePart = (p) => aiAction({ kind: "part", n: p.n, courseId: scope.courseId, course: courseName(scope.courseId), lecture: scope.lectures[0] });
-  const learnSub = !cur ? "All learned. Go again to keep it fresh." : hasQs(cur) ? `Round ${cur.n} of ${rec.parts.length}: ${cur.title}` : `Round ${cur.n} of ${rec.parts.length}: your AI writes its questions first`;
+  const makePart = async (p) => { await generatePart(scope, p.n); toast(`Curating ${partPlace(rec.parts, p.n).label}. It's ready in a minute or two.`, { ms: 6000 }); };
+  const place = cur ? `${partPlace(rec.parts, cur.n).label} · about ${minsOf(cur)} min` : "";
+  const learnSub = !cur ? "All locked in. Go again to keep it fresh." : hasQs(cur) ? place : `${place} · curating its questions`;
   const learn = () => (!cur ? startPart(scope, rec.parts[Math.floor(Math.random() * rec.parts.length)].n) : hasQs(cur) ? startPart(scope, cur.n) : makePart(cur));
   const mode = (ico, title, sub, fn, { primary = false, disabled = false } = {}) =>
     h("button", { class: "mode-btn" + (primary ? " primary" : ""), disabled, title: sub, onclick: run(fn) }, icon(ico, 20), h("b", {}, title), h("small", {}, sub));
   const flash = async () => { const { openFlashcards } = await import("./sheet.js"); return openFlashcards(scope); };
+  const nRules = allRules(rec.cl).length;
+  const openReview = () => chrome.tabs.create({ url: chrome.runtime.getURL(`viewer/review.html?key=${encodeURIComponent(key)}`) });
   const more = h("details", { class: "set-more" }, h("summary", {}, "More"),
-    tile("book", "Study guide", "A summary, key ideas and examples from your AI", () => lectureChatAsk(scope, "guide")),
+    tile("layers", "Review sheet", `Every term${nRules ? " and rule" : ""} of this lecture on one page, to read or print`, openReview),
+    tile("book", "Study guide", "A summary, key ideas and examples", () => lectureChatAsk(scope, "guide")),
     tile("pen", "Ask about this lecture", "A chat that already has this lecture, for your own questions", () => lectureChatAsk(scope, "ask")),
-    tile("spark", "New test from my AI", "Brand-new questions on a random sample of the lecture", () => freshAssessment(scope, { count: 15 })),
+    tile("spark", "New test", "Brand-new questions on a random sample of the lecture", () => freshAssessment(scope, { count: 15 })),
     scope.lectures?.some((l) => l.type === "File" || l.type === "Page") ? tile("download", "Download the slides", "One zip in Downloads › CampusPilot", async () => { const { downloadLecture } = await import("./sheet.js"); return downloadLecture(scope); }) : null,
-    h("details", { class: "topic-more" }, h("summary", {}, `All ${plural(rec.parts.length, "round")}`),
-      canRegroup ? h("div", { class: "note" }, `${plural(rec.parts.length, "round")} is a lot for one lecture. `,
-        h("button", { class: "linkish", onclick: run(async () => { await regroupParts(key); toast(`Now ${plural(fewer, "round")}. Your questions and progress stay.`); }) }, `Combine into ${fewer} bigger rounds`)) : null,
+    h("details", { class: "topic-more" }, h("summary", {}, `All ${plural(rec.parts.length, "part")}`),
+      canRegroup ? h("div", { class: "note" }, `${plural(rec.parts.length, "part")} is a lot for one lecture. `,
+        h("button", { class: "linkish", onclick: run(async () => { await regroupParts(key); toast(`Now ${plural(fewer, "part")}. Your questions and progress stay.`); }) }, `Combine into ${fewer} bigger parts`)) : null,
       h("div", { class: "part-list" }, rec.parts.map(partRow))),
-    h("div", { class: "row", style: "margin-top:8px;gap:14px;flex-wrap:wrap" }, rebuild,
-      sameChat(rec) ? h("a", { class: "linkish", href: rec.chat.url, target: "_blank", rel: "noopener" }, `Open this lecture's ${ai().name} chat`) : null));
-  return h("div", { class: "sheet-sec set" }, makingEl,
+    null);
+  return h("div", { class: "sheet-sec set" },
     h("div", { class: "set-prog" },
-      h("b", {}, `${nLearned} of ${lvAll.length} learned`),
-      h("div", { class: "set-bar", role: "img", "aria-label": `${nLearned} learned, ${nLearning} still learning, ${nNew} not started` },
+      // Lead with what's been done: locked in once anything is, practiced until then.
+      h("div", { class: "set-prog-top" }, !nLearned && !nLearning ? h("b", {}, `${plural(lvAll.length, "idea")} to learn`) : nLearned || !nLearning ? h("b", { class: "locked-count" }, star(), `${nLearned} of ${lvAll.length} locked in`) : h("b", { class: "practiced-count" }, icon("check", 15), `${nLearning} of ${lvAll.length} practiced`),
+        h("span", { class: "meta" }, !nLearned && !nLearning ? `in ${plural(rec.parts.length, "part")}` : nLearned || !nLearning ? [nLearning ? `${nLearning} practiced` : "", nNew ? `${nNew} not started` : ""].filter(Boolean).join(" · ") : nNew ? `${nNew} not started` : "Right again tomorrow locks them in")),
+      h("div", { class: "set-bar", role: "img", "aria-label": `${nLearned} locked in, ${nLearning} practiced, ${nNew} not started` },
         h("i", { class: "done", style: `width:${lvAll.length ? (nLearned / lvAll.length) * 100 : 0}%` }), h("i", { class: "going", style: `width:${lvAll.length ? (nLearning / lvAll.length) * 100 : 0}%` })),
-      h("div", { class: "set-legend" }, h("span", { class: "lv-mastered" }, h("span", { class: "cl-dot" }), `${nLearned} learned`), h("span", { class: "lv-learning" }, h("span", { class: "cl-dot" }), `${nLearning} still learning`), h("span", { class: "lv-new" }, h("span", { class: "cl-dot" }), `${nNew} not started`))),
+      h("div", { class: "set-legend" }, h("span", { class: "lv-learning" }, h("span", { class: "cl-dot" }), "Practiced: right once"), h("span", { class: "lv-mastered" }, star(11), "Locked in: right again another day"))),
     h("div", { class: "set-modes" },
       mode("play", cur && lvAll.some((x) => x !== "new") ? "Keep learning" : cur ? "Learn" : "Review", learnSub, learn, { primary: true }),
-      mode("cards", "Flashcards", "Key terms", flash),
+      mode("cards", "Flashcards", nRules ? "Key terms and rules" : "Key terms", flash),
       mode("timer", "Test", bank.length >= 5 ? "15 questions, results at the end" : "After your first Learn round", () => poolAssessmentStart(scope, { count: 15, timed: false }), { disabled: bank.length < 5 })),
-    !cov.ok ? h("div", { class: "note warn" },
+    !cov.ok && !cov.fixed ? h("div", { class: "note warn" },
       cov.missing.length ? `${cov.missing.length === 1 ? `${cap(rec.unit)} ${cov.missing[0]} isn't` : `${plural(cov.missing.length, rec.unit)} aren't`} covered yet. ` : "",
       weakSlides.length ? `${plural(weakSlides.length, rec.unit)} may be thin. ` : "",
-      h("button", { class: "linkish", onclick: run(() => aiAction({ kind: "checklist", courseId: scope.courseId, course: courseName(scope.courseId), lecture: scope.lectures[0], fix: { missing: [...cov.missing, ...weakSlides].sort((a, b) => a - b), weak: cov.weak } })) }, "Fill them in")) : null,
-    h("div", { class: "sheet-label", style: "margin-top:12px" }, "What you'll learn", h("span", {}, plural(lvAll.length, "thing"))),
+      h("button", { class: "linkish", onclick: run(() => buildChecklist(scope, { fix: true })) }, "Fill them in")) : null,
+    h("div", { class: "sheet-label", style: "margin-top:12px" }, "What you'll learn", h("span", {}, plural(lvAll.length, "idea"))),
     h("div", { class: "set-items" }, rec.cl.sections.map((sec) => h("div", { class: "cl-sec" }, h("b", {}, sec.title),
       h("ul", { class: "cl-items" }, sec.items.map((it) => {
         const lv = itemLevel(stats[it.id], rule);
-        return h("li", { class: `lv-${lv === "review" ? "learning" : lv}` }, h("span", { class: "cl-dot", title: LEVEL_LABEL[lv] }), h("span", { class: "grow" }, rich(it.text)),
+        return h("li", { class: `lv-${lv === "review" ? "learning" : lv}` }, h("span", { class: "cl-dot", title: LEVEL_LABEL[lv] }),
+          h("span", { class: "grow" }, rich(it.text),
+            it.rules?.length ? h("ul", { class: "cl-rules" }, it.rules.map((r) => h("li", { class: r.key ? "key" : "", title: r.key ? "A rule that often decides the answer: always tested" : "" }, rich(r.text)))) : null),
           it.slides.length ? h("small", {}, `${rec.unit === "cell" ? "cell" : "slide"} ${it.slides.join(", ")}`) : null);
       }))))),
     more);
+}
+
+// ---------- mixed review (within one course) ----------
+// Ideas you've already practiced, from different lectures of this course, mixed together: telling them apart is the
+// practice. Ones that are due to come back go first; "which method fits?" questions are preferred where they exist.
+export function mixedPick(bank, { lectureKeys, stats, rule, count = 12, rand = Math.random }) {
+  const byItem = new Map();
+  for (const q of bank) {
+    if (q.v !== 2 || !lectureKeys.includes(q.lectureKey) || !q.items?.length) continue;
+    const lv = itemLevel(stats[q.lectureKey]?.[q.items[0]], rule);
+    if (lv === "new") continue;
+    const k = `${q.lectureKey}|${q.items[0]}`;
+    if (!byItem.has(k)) byItem.set(k, { key: q.lectureKey, lv, last: Math.max(0, ...(stats[q.lectureKey][q.items[0]] || []).map((x) => x.at || 0)), qs: [] });
+    byItem.get(k).qs.push(q);
+  }
+  const W = { review: 0, learning: 1, mastered: 2 };
+  const perLecture = new Map();
+  for (const it of [...byItem.values()].sort((a, b) => W[a.lv] - W[b.lv] || a.last - b.last)) { if (!perLecture.has(it.key)) perLecture.set(it.key, []); perLecture.get(it.key).push(it); }
+  // one from each lecture in turn, so two in a row are rarely from the same one
+  const out = [], used = new Set(), lists = [...perLecture.values()];
+  for (let round = 0; out.length < count && lists.some((l) => l[round]); round++) for (const l of lists) {
+    const it = l[round]; if (!it || out.length >= count) continue;
+    const q = [...it.qs].sort((a, b) => (!!b.plan - !!a.plan) || (a.seen || 0) - (b.seen || 0) || rand() - 0.5).find((x) => !used.has(x.group || x.id));
+    if (q) { out.push(q); used.add(q.group || q.id); }
+  }
+  return { list: out, lectures: perLecture.size };
+}
+export async function mixedReview(scope) {
+  const all = await getCL();
+  const keys = scope.lectures.map((l) => l.key).filter((k) => all[k]);
+  const bank = await allQuestions(scope.courseId);
+  const { list } = mixedPick(bank, { lectureKeys: keys, stats: await getStats(), rule: ruleFor(scope.courseId) });
+  if (list.length < 4) return toast("Mixed review uses ideas you've already practiced. Do a Learn round in a couple of lectures first.", { ms: 7000 });
+  await startSession(list, { mode: "mixed", title: `${scope.title}: mixed review`, minutes: Math.max(5, Math.round((list.length * 1.2) / 5) * 5), versions: bank.filter((q) => q.v === 2 && keys.includes(q.lectureKey)) });
+}
+
+// ---------- this week (Home) ----------
+/** What this week's practice earned, across courses: ideas locked in, ideas practiced, in how many classes, and on
+ *  which days (so a class-day streak can be built on it later). The week starts Monday. */
+export async function weekProgress({ hidden = [], start = null, end = Infinity } = {}) {
+  const now = new Date(); start ??= new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7)).getTime();
+  const [all, stats] = [await getCL(), await getStats()];
+  const out = { locked: 0, practiced: 0, courses: new Set(), days: new Set(), start };
+  for (const [key, items] of Object.entries(stats)) {
+    const rec = all[key]; if (!rec || hidden.includes(rec.courseId)) continue;
+    const rule = ruleFor(rec.courseId);
+    for (const hist of Object.values(items || {})) {
+      const recent = (hist || []).filter((x) => x.at >= start && x.at < end); if (!recent.length) continue;
+      recent.forEach((x) => out.days.add(new Date(x.at).toDateString()));
+      const was = itemLevel(hist.filter((x) => x.at < start), rule), is = itemLevel(hist.filter((x) => x.at < end), rule);
+      if (is === "mastered" && was !== "mastered") { out.locked++; out.courses.add(rec.courseId); }
+      else if (is !== "new" && was === "new") { out.practiced++; out.courses.add(rec.courseId); }
+    }
+  }
+  return out;
 }
 
 // Module / course: assessments across lectures that have checklists.
@@ -564,8 +675,10 @@ export async function multiSection(scope, { tile }) {
   const stats = await getStats();
   const rows = withCL.map((l) => { const mm = lectureMastery(all[l.key].cl, stats[l.key] || {}, ruleFor(scope.courseId)); return h("div", { class: "topic-row" }, h("span", { class: "grow" }, l.title), h("span", { class: "meter" }, h("i", { style: `width:${mm.total ? Math.round((mm.mastered / mm.total) * 100) : 0}%` })), h("small", {}, `${mm.mastered}/${mm.total}`)); });
   const sub = { ...scope, lectures: withCL };
+  const practicedIn = withCL.filter((l) => Object.values(stats[l.key] || {}).some((hh) => hh?.length)).length;
   return h("div", { class: "sheet-sec" }, h("div", { class: "sheet-label" }, "Lecture mastery", h("span", {}, plural(withCL.length, "lecture"))),
     ...rows,
+    practicedIn >= 2 ? tile("shuffle", "Mixed review", "About 10 min: ideas you've practiced, from different lectures, mixed together", () => mixedReview(sub)) : null,
     tile("timer", "Assessment across these lectures", "20 mixed questions from your banks; results at the end", () => poolAssessmentStart(sub, { count: 20 })),
-    tile("spark", "Fresh assessment from my AI", "Brand-new mixed questions across these lectures", () => freshAssessment(sub, { count: 20 })));
+    tile("spark", "Fresh assessment", "Brand-new mixed questions across these lectures", () => freshAssessment(sub, { count: 20 })));
 }

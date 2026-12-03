@@ -137,3 +137,6 @@ select { max-width: 100%; min-width: 0; padding-right: 28px; text-overflow: elli
 .folded > :not(.fold-head) { display: none !important; }
 .folded > .fold-head { margin-bottom: 0 !important; }
 .card .acts { display: flex; gap: 6px; flex-wrap: wrap; }
+/* study time left over after the plan's sittings: lighter, so the sittings stand out */
+.ev.study.free { opacity: .55; border-style: dashed; }
+.ev.study.free b { font-weight: 600; }

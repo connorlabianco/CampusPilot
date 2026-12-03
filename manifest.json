@@ -1,10 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "CampusPilot \u2013 study planner for Canvas LMS",
-  "version": "6.5.0",
-  "description": "Master your Canvas lectures, plan your week around your classes, and study with the AI you already use.",
+  "name": "CampusPilot – Practice Tests, Flashcards & Planner for Canvas",
+  "version": "7.0.0",
+  "description": "Practice from your lectures, exam prep, what's due, a study schedule, what-if grades and search, right next to Canvas. Free.",
   "permissions": [
-    "activeTab",
     "storage",
     "sidePanel",
     "alarms",
@@ -55,6 +54,7 @@
         "https://*.instructure.com/*/external_tools/*"
       ],
       "js": [
+        "content/probe.js",
         "content/look.js"
       ],
       "run_at": "document_start"
@@ -68,6 +68,7 @@
         "https://*.instructure.com/*/external_tools/*"
       ],
       "js": [
+        "content/probe.js",
         "content/enhance.js"
       ],
       "css": [
@@ -95,6 +96,7 @@
         "https://*.instructure.com/calendar*"
       ],
       "js": [
+        "content/probe.js",
         "content/calendar.js"
       ],
       "css": [

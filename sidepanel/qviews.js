@@ -1,7 +1,7 @@
 // Drawing and checking the v2 question formats inside the practice window. Everything is graded here, offline.
 import { h, ai } from "./core.js";
 import { rich } from "../lib/rich.js";
-import { filled, shownNumber, gradeMulti, gradeMatch, gradeOrder, gradeNumeric, gradePoints, gradeSteps } from "../lib/qtypes.js";
+import { filled, shownNumber, gradeMulti, gradeMatch, gradeOrder, gradeNumeric, gradePoints, gradeSteps, gradeWork } from "../lib/qtypes.js";
 import { closeEnough } from "../lib/formula.js";
 
 const LETTERS = "ABCDEFGH";
@@ -24,6 +24,7 @@ export function setupV2(q) {
 /**
  * ctx: { ui (per-question state object), exam (no feedback until the end), grade(g, extra), next(), redraw(), inst (fresh numbers) }
  */
+const check_ = () => { const el = h("span", { class: "fx-check", "aria-hidden": "true" }); el.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5" stroke-width="1.8" opacity=".35"/><path d="M7.5 12.4l3.1 3.1 5.9-6.4"/></svg>'; return el; };
 export function drawV2(body, q, ctx) {
   const d = q.data || {}, ui = ctx.ui, inst = ctx.inst, setup = ctx.setup || {};
   const txt = (s) => rich(filled(s, inst));
@@ -36,7 +37,13 @@ export function drawV2(body, q, ctx) {
     return h("button", { class: "hint-btn", title: "A nudge toward the idea, not the answer. Practice still counts; mastery needs a later answer without hints.",
       onclick: () => { (ui.hints ||= {})[key] = true; ctx.markHelp?.(); ctx.redraw(); } }, "Hint");
   };
-  if (q.type !== "steps") { const hb = hintBox(q.hint, "q"); if (hb) body.append(hb); }
+  // "Reveal answer": see it and why. The question doesn't count, and comes back later in the round.
+  const revealBtn = () => (ctx.reveal && !ui.done ? h("button", { class: "reveal-btn", title: "See the answer and why. This question won't count; it comes back later in this round, in different words.",
+    onclick: () => { ui.done = true; ui.grade = "shown"; if (q.type === "explain") ui.checked = true; ctx.reveal(); ctx.redraw(); } }, "Reveal answer") : null);
+  {
+    const hb = q.type !== "steps" && q.type !== "work" ? hintBox(q.hint, "q") : null, rb = revealBtn();
+    if (hb || rb) body.append(h("div", { class: "rn-helps" }, hb, rb));
+  }
 
   const done = (g, extra = {}) => {
     ui.grade = g; ui.done = true;
@@ -47,8 +54,9 @@ export function drawV2(body, q, ctx) {
   const fb = (extra = null) => {
     if (!ui.done || ctx.exam) return;
     const g = ui.grade;
-    body.append(h("div", { class: "rn-fb " + (g === "right" ? "good" : g === "partial" ? "part" : "bad"), role: "status" },
-      h("b", {}, g === "right" ? "Correct" : g === "partial" ? "Partly right" : "Not quite"),
+    body.append(h("div", { class: "rn-fb " + (g === "shown" ? "shown" : g === "right" ? "good" : g === "partial" ? "part" : "bad"), role: "status" },
+      h("b", {}, g === "right" ? check_() : null, g === "shown" ? "Here's the answer" : g === "right" ? "Correct" : g === "partial" ? "Partly right" : "Not quite"),
+      g === "shown" ? h("small", { class: "shown-note" }, "This one doesn't count. It comes back later in this round.") : null,
       extra, q.explanation ? h("div", {}, txt(q.explanation)) : null));
     body.append(h("button", { class: "btn block", "data-autofocus": true, onclick: ctx.next }, ctx.last ? "See results" : "Next", h("kbd", {}, "Enter")));
   };
@@ -109,7 +117,7 @@ export function drawV2(body, q, ctx) {
       });
       body.append(list);
     }
-    fb(ui.done && ui.tf !== d.answer ? h("div", {}, `It's ${d.answer ? "true" : "false"}.`) : null);
+    fb(ui.done && ui.tf !== d.answer ? h("div", {}, `It's ${d.answer ? "true" : "false"}.`, ui.grade === "shown" && d.reasons?.[d.reason] ? [" ", txt(d.reasons[d.reason])] : null) : null);
   }
 
   else if (q.type === "match") {
@@ -153,6 +161,55 @@ export function drawV2(body, q, ctx) {
     fb(ui.done ? h("div", {}, "Answer: ", h("b", {}, String(shownNumber(answer, q))), d.unit ? ` ${d.unit}` : "") : null);
   }
 
+  else if (q.type === "work") {
+    // A problem worked out on paper. Plan it (which approach?), do it (Stuck? shows what to do in the next step),
+    // lock in a final number; then the full solution. Stuck or a wrong plan: it counts as practiced, not locked in, today.
+    const pl = ctx.exam ? null : d.plan, n = d.steps.length;
+    ui.stuck ||= 0;
+    const planned = !pl || ui.planPick != null || ui.done;
+    const stage = (num, title, on, ...kids) => h("div", { class: "wk-stage" + (on ? " on" : " past") }, h("div", { class: "wk-label" }, h("span", { class: "wk-n" }, String(num)), title), ...kids);
+    if (pl) {
+      if (ui.planPick == null && !ui.done) {
+        const list = h("div", { class: "rn-opts" });
+        const order = (ui.planOrder ||= shuffled(pl.options.map((_, i) => i)));
+        order.forEach((orig, k) => list.append(h("button", { class: "rn-opt", "data-key": LETTERS[k], onclick: () => { ui.planPick = orig; if (orig !== pl.answer) ctx.markHelp?.(); ctx.redraw(); } }, h("span", { class: "key" }, LETTERS[k]), h("span", {}, txt(pl.options[orig])))));
+        body.append(stage(1, "Plan it", true, h("div", { class: "wk-ask" }, txt(pl.question)), list));
+      } else {
+        const ok = ui.planPick === pl.answer;
+        body.append(stage(1, "Plan", false, h("div", { class: "wk-plan " + (ui.planPick == null ? "" : ok ? "right" : "wrong") },
+          ui.planPick == null ? null : h("b", {}, ok ? "✓ " : "✗ "), txt(pl.options[pl.answer]),
+          ui.planPick != null && !ok ? h("small", {}, "You picked: ", txt(pl.options[ui.planPick])) : null)));
+      }
+    }
+    if (planned) {
+      const input = h("input", { type: "text", inputmode: "decimal", class: "rn-num", "aria-label": "Your final answer", placeholder: "Final answer", value: ui.typed || "", disabled: ui.done,
+        oninput: (e) => (ui.typed = e.target.value), onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } } });
+      const submit = () => { if (!String(ui.typed || "").trim() || ui.done) return; done(gradeWork(ui.typed, d), { given: ui.typed }); };
+      const round = d.decimals === 0 ? "Round to a whole number" : `Round to ${d.decimals} decimal place${d.decimals === 1 ? "" : "s"}`;
+      if (!ui.done) {
+        const helps = d.steps.slice(0, ui.stuck).map((st, i) => h("div", { class: "wk-help", role: "note" }, h("b", {}, `Step ${i + 1} of ${n}${st.do ? `: ` : ""}`, st.do ? txt(st.do) : null), h("div", {}, txt(st.help))));
+        const stuckBtn = ctx.exam || ui.stuck >= n ? null : h("button", { class: "stuck-btn", title: "Shows what to do in the next step, not its result. Using it means this counts as practiced, not locked in, today.",
+          onclick: () => { ui.stuck++; ctx.markHelp?.(); ctx.redraw(); } }, ui.stuck ? `Still stuck? Show step ${ui.stuck + 1}` : "Stuck?");
+        body.append(stage(pl ? 2 : 1, ctx.exam ? "Work it out" : "Do it on paper", true,
+          h("div", { class: "wk-ask muted" }, `${n} steps. Keep exact fractions as you go; round only at the end.`),
+          ...helps, stuckBtn,
+          h("div", { class: "rn-numrow" }, input, d.unit ? h("span", { class: "muted" }, d.unit) : null),
+          h("div", { class: "wk-round" }, round + "."),
+          check(ctx.exam ? "Next" : "Lock in answer", submit)));
+        if (planned && !ui.focused) { ui.focused = true; queueMicrotask(() => input.focus()); }
+      } else if (!ctx.exam) {
+        const shownAns = Number(d.answer.toFixed(d.decimals));
+        const used = ui.stuck > 0 || (pl && ui.planPick != null && ui.planPick !== pl.answer);
+        fb(h("div", { class: "wk-sol" },
+          ui.grade !== "shown" && ui.typed ? h("div", { class: "wk-yours" }, "Your answer: ", h("b", {}, String(ui.typed)), d.unit ? ` ${d.unit}` : "") : null,
+          h("div", { class: "wk-final" }, "Answer: ", d.exact ? [txt(/\$/.test(d.exact) ? d.exact : `$${d.exact}$`), " ≈ "] : null, h("b", {}, String(shownAns)), d.unit ? ` ${d.unit}` : ""),
+          ui.grade === "right" && used ? h("small", { class: "shown-note" }, "Right. Because you had help on the way, this counts as practiced today; get it without help on a later day to lock it in.") : null,
+          h("div", { class: "wk-steps" }, h("div", { class: "wk-label" }, "Full solution"),
+            d.steps.map((st, i) => h("div", { class: "wk-step" }, h("span", { class: "wk-n" }, String(i + 1)), h("div", { class: "grow" }, st.do ? h("b", {}, txt(st.do)) : null, h("div", { class: "wk-work" }, txt(st.work))))))));
+      }
+    }
+  }
+
   else if (q.type === "error") {
     const list = h("div", { class: "rn-opts lines" });
     d.lines.forEach((line, n) => {
@@ -166,9 +223,13 @@ export function drawV2(body, q, ctx) {
   }
 
   else if (q.type === "steps") {
-    ui.step ??= 0; ui.res ||= [];
-    if (d.example) body.append(h("details", { class: "rn-example", open: ui.step === 0 && !ctx.exam },
+    // Fading in: the first steps are done for you (shown with their answers) until you've got this kind of problem.
+    const given = ctx.exam ? 0 : Math.min(ctx.fade || 0, d.steps.length - 1);
+    ui.step ??= given; ui.res ||= d.steps.map((_, i) => (i < given ? null : undefined));
+    if (ui.grade === "shown") { ui.step = d.steps.length - 1; ui.res = ui.res.map((r) => (r === undefined ? null : r)); }
+    if (d.example) body.append(h("details", { class: "rn-example", open: (ui.step === given && !ctx.exam) && !ui.done },
       h("summary", {}, "Worked example (study it, then try yours)"), h("div", {}, txt(d.example))));
+    if (given && !ui.done) body.append(h("div", { class: "rn-fade-note" }, given === d.steps.length - 1 ? "The first steps are done for you this time. You finish it." : "The first steps are done for you. You do the rest."));
     d.steps.forEach((st, i) => {
       if (i > ui.step) return;
       const box = h("div", { class: "rn-step" + (i < ui.step ? " past" : "") }, h("div", { class: "rn-step-q" }, h("b", {}, `Step ${i + 1}. `), txt(st.question)));
@@ -176,10 +237,10 @@ export function drawV2(body, q, ctx) {
       const finishStep = (ok) => {
         ui.res[i] = ok;
         if (i + 1 < d.steps.length) { ui.step = i + 1; ctx.redraw(); }
-        else done(gradeSteps(ui.res), { given: ui.res.map((r) => (r ? "✓" : "✗")).join(" ") });
+        else done(gradeSteps(ui.res.filter((r) => r != null)), { given: ui.res.map((r) => (r == null ? "·" : r ? "✓" : "✗")).join(" ") });
       };
       if (i < ui.step || ui.done) {
-        box.append(h("div", { class: `rn-step-a ${ui.res[i] ? "right" : "wrong"}` }, ui.res[i] ? "✓ " : "✗ Answer: ",
+        box.append(h("div", { class: `rn-step-a ${ui.res[i] == null ? "given" : ui.res[i] ? "right" : "wrong"}` }, ui.res[i] == null ? "" : ui.res[i] ? "✓ " : "✗ Answer: ",
           st.options ? txt(st.options[st.answer]) : String(shownNumber(ans, q))));
       } else if (st.options) {
         const list = h("div", { class: "rn-opts" });
@@ -218,10 +279,10 @@ export function drawV2(body, q, ctx) {
       ui.ticks ||= d.points.map(() => false);
       body.append(
         ui.typed?.trim() ? h("div", { class: "rn-yours" }, h("div", { class: "meta" }, "Yours"), ui.typed) : null,
-        ui.aiGrading ? h("div", { class: "meta" }, "Gemini is reading your answer…") : h("div", { class: "field" }, ui.aiTicked ? "Gemini ticked the key points it found in your answer. Change any it got wrong:" : "Tick each key point your answer covered (in any words):"),
+        ui.aiGrading ? h("div", { class: "meta" }, "Reading your answer…") : h("div", { class: "field" }, ui.aiTicked ? "The key points found in your answer are ticked. Change any it got wrong:" : "Tick each key point your answer covered (in any words):"),
         h("div", { class: "rn-points" }, d.points.map((p, i) => h("label", { class: "rn-point" },
           h("input", { type: "checkbox", checked: ui.ticks[i], disabled: ui.done, onchange: (e) => { ui.ticks[i] = e.target.checked; } }), h("span", {}, txt(p))))),
-        h("details", { class: "rn-model" }, h("summary", {}, "Model answer"), h("div", {}, txt(d.answer))));
+        h("details", { class: "rn-model", open: ui.grade === "shown" }, h("summary", {}, "Model answer"), h("div", {}, txt(d.answer))));
       if (!ui.done && !ui.aiGrading) body.append(check("Done", () => done(gradePoints(ui.ticks.filter(Boolean).length, d.points.length), { given: ui.typed || "" })));
       fb();
     }

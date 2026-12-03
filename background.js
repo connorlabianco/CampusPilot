@@ -1,14 +1,18 @@
 import { CanvasClient, stripHtml, hash } from "./lib/canvas.js";
 import * as lib from "./lib/library.js";
 import { allQuestions } from "./lib/quiz.js";
-import { formatOf } from "./lib/extract.js";
+// Loaded up front: a service worker can't import() on demand.
+import * as filecache from "./lib/filecache.js";
+import { generate as aiGenerate, getKey as aiKey, fileParts as aiFiles } from "./lib/gemini.js";
+import * as curator from "./lib/curator.js";
+import { formatOf, analyzeFile, markdownSlides } from "./lib/extract.js";
 import { isLocked, isBlockedAssignment } from "./lib/safety.js";
 import { openWork } from "./lib/packs.js";
 import * as gcal from "./lib/gcal.js";
 import * as hubApi from "./lib/jupyterhub.js";
-import { isGitPullLink, nbToMarkdown, hubFromLink, jupyterHint, knownHubs, hubForCourse, nbCellsText, nbProblemText, notebookData, summarizeData, notebookDirs, prettyNotebook } from "./lib/jupyter.js";
+import { isGitPullLink, nbToMarkdown, hubFromLink, jupyterHint, knownHubs, hubForCourse, nbCellsText, nbProblemText, notebookData, summarizeData, notebookDirs, prettyNotebook, hubDecks } from "./lib/jupyter.js";
 import { connOn, migrateConn } from "./lib/conn.js";
-import { timeSnippets, weekEvents, mondayOf, addDays, ymd, emptyWeek } from "./lib/schedule.js";
+import { timeSnippets, weekEvents, mondayOf, addDays, ymd, emptyWeek, classTimesPrompt, parseSchedule, mergeClasses, applyCanvasGroups, sectionSteps, freeStudy } from "./lib/schedule.js";
 import { planDays, planInfo } from "./lib/planner.js";
 import { download, waitForDownload } from "./lib/dl.js";
 import { parseSyllabusWeights } from "./lib/grades.js";
@@ -21,6 +25,7 @@ import * as vids from "./lib/videos.js";
 import * as gsync from "./lib/sync.js";
 import { logError } from "./lib/errlog.js";
 import { toolsIn } from "./lib/tools.js";
+import { studyable } from "./lib/lecturekind.js";
 
 // Keep CampusPilot's downloads in their "CampusPilot/…" folders. Without this, another downloads
 // extension or the server's suggested name can override the path and files land loose in Downloads.
@@ -56,12 +61,12 @@ export const DEFAULT_SETTINGS = {
   // Canvas look (see lib/look.js); empty = defaults
   look: null,
   // v5: your AI (any chat assistant, by copy and paste), quiz defaults, notebooks per course
-  aiProvider: "", aiName: "", aiUrl: "", aiClipboard: true, aiAutofill: true,
+  aiProvider: "",
   quizCount: 10, quizDifficulty: "mixed",
   jupyterCourseFolders: {},
   gradescopeMap: {},
   videoHost: "", videoFolderMap: {},
-  videoSpeedOn: true, videoSpeedMore: false,
+  videoSpeedOn: false, // Home › Video speed (every website)
   onboarded: false,
 };
 
@@ -290,15 +295,15 @@ async function pairWithGemma(courseId, snapshot, items, list) {
   const { gsSubmitted = {}, gsPairAsked = {} } = await chrome.storage.local.get(["gsSubmitted", "gsPairAsked"]);
   const pairs = { ...(gsSubmitted[courseId]?.pairs || {}) };
   const s = await settings();
-  if (s.aiProvider !== "gemini-key") return pairs;
+  // (Used to need the built-in key to be picked over an AI website; without it these assignments stayed on the list.)
+  if (!(await aiKey())?.key) return pairs;
   const c = snapshot?.courses.find((x) => x.id === courseId);
   const asked = new Set(gsPairAsked[courseId] || []);
   const todo = (c?.assignments || []).filter((a) => !a.submitted && /gradescope/i.test(a.kind_label || "") && !pairs[a.id] && !asked.has(a.id) && !gs.matchItem(a, items));
   if (!todo.length || !items.length) return pairs;
   const gsList = list.map((g, i) => ({ i, name: g.name, due: g.due || null }));
   const text = `Match each Canvas assignment to the Gradescope assignment that is the same piece of work, or null if none is. Names are often written differently ("Week 7 problems" vs "Problem Set 7"); due dates usually match. Never pair different numbers (HW 3 is not HW 30).\n\nCanvas assignments:\n${todo.map((a) => JSON.stringify({ id: a.id, name: a.name, due: a.due_at })).join("\n")}\n\nGradescope assignments:\n${gsList.map((g) => JSON.stringify(g)).join("\n")}\n\nReply with ONLY this JSON: {"pairs":[{"canvas":<id>,"gradescope":<i or null>}]}`;
-  const { generate } = await import("./lib/gemini.js");
-  const reply = (await generate([{ role: "user", parts: [{ text }] }], { kind: "small", json: true })).text;
+  const reply = (await aiGenerate([{ role: "user", parts: [{ text }] }], { kind: "small", json: true, strict: true })).text;
   const o = JSON.parse((reply.match(/\{[\s\S]*\}/) || ["{}"])[0]);
   for (const p of o.pairs || []) {
     const a = todo.find((x) => String(x.id) === String(p.canvas));
@@ -386,7 +391,12 @@ async function jupyterScan(courseId) {
     c.announcements([courseId], 120).catch(() => []),
   ]);
   let canvasLink = null; // a Canvas menu tab or module item that launches the hub (the address shows only once opened)
-  for (const tb of tabs || []) if (!tb.hidden && /jupyter|datahub|notebook/i.test(tb.label || "")) { found = true; canvasLink ||= tb.html_url ? new URL(tb.html_url, c.baseUrl).href : null; }
+  // Only an external tool in the course menu: Canvas has its own "Notebook" tab (the student's notes on pages), which
+  // has nothing to do with Jupyter, so a tab counts only when it's an external tool named for Jupyter or a data hub.
+  for (const tb of tabs || []) {
+    if (tb.hidden || tb.type !== "external" || /^notebook$/i.test(tb.id || "")) continue;
+    if (/jupyter|datahub|data\s*hub/i.test(tb.label || "")) { found = true; canvasLink ||= tb.html_url ? new URL(tb.html_url, c.baseUrl).href : null; }
+  }
   for (const m of mods || []) for (const i of m.items || []) {
     if (i.external_url) see(i.external_url, i.title || "");
     if (i.type === "ExternalTool" && /jupyter|datahub/i.test(i.title || "") && i.html_url) { found = true; canvasLink ||= i.html_url; }
@@ -424,7 +434,7 @@ async function hubFromCanvas(link) {
 // Which courses use Gradescope or Jupyter notebooks? Each course is looked at when it first appears and then once a
 // week: Gradescope in its Canvas menu, modules or assignments; Jupyter links in its modules and assignment pages (or
 // a hub already set up for it). Found = on for that course (unless the student unticked it); not found = off.
-const SCAN_V = 4; // raise when the way courses are looked at changes, so every course is looked at again
+const SCAN_V = 5; // raise when the way courses are looked at changes, so every course is looked at again
 let scanning = null;
 function scanConnections(opts) { return (scanning ||= scanConnectionsNow(opts).finally(() => { scanning = null; })); }
 async function scanConnectionsNow({ force = false } = {}) {
@@ -546,6 +556,12 @@ async function readFileRemote(file) {
   driveBackupSoon();
   return r.data;
 }
+async function canvasTab() {
+  const tabs = await chrome.tabs.query({ url: ["https://*.instructure.com/*"] }).catch(() => []);
+  if (!tabs.length) return null;
+  const [win] = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).then((w) => [w]).catch(() => [null]);
+  return tabs.find((t) => t.active && t.windowId === win?.id) || tabs.find((t) => t.active) || tabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
+}
 // Saved lecture files go to the Google Drive app folder a little after they're saved (sync on only).
 let driveTimer = null;
 function driveBackupSoon(ms = 60e3) {
@@ -559,7 +575,7 @@ const docKey = (courseId, l) => l.doc_key || (l.type === "Page" ? `${courseId}:P
 
 // ---------- JupyterHub notebooks as lectures ----------
 const pathKey = (p) => { let h = 2166136261; for (let i = 0; i < p.length; i++) { h ^= p.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); };
-/** The course's lecture notebooks (folders sorted as lecture material), from the last look at its hub. */
+/** The course's notebooks, from the last look at its hub. */
 async function hubLectures(courseId) {
   const s = await settings();
   if (!connOn(s, "jupyter", courseId)) return [];
@@ -571,15 +587,95 @@ async function hubLectures(courseId) {
   const dirs = notebookDirs(files, folders, (s.jupyterKinds || {})[courseId] || {});
   const out = [];
   let i = 0;
+  // Every notebook in the course's folders, in one "JupyterHub" folder in Lectures. Ones in lecture folders count as
+  // lectures (they can get study sets by themselves); homework notebooks are listed too, as homework.
   for (const [dir, g] of Object.entries(dirs)) {
-    if (g.kind !== "lecture") continue;
     for (const f of g.notebooks.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }))) {
       const key = `${courseId}:J:${pathKey(f.path)}`;
-      out.push({ key, doc_key: key, course_id: courseId, title: prettyNotebook(f.path), module: "From JupyterHub", module_id: "jhub", module_index: 100000,
-        position: i++, type: "Notebook", is_lecture: true, hub, path: f.path, date: f.last_modified || null, url: `${hub}/hub/user-redirect/lab/tree/${f.path.split("/").map(encodeURIComponent).join("/")}` });
+      out.push({ key, doc_key: key, course_id: courseId, title: prettyNotebook(f.path), module: "JupyterHub", module_id: "jhub", module_index: 100000,
+        position: i++, type: "Notebook", is_lecture: g.kind === "lecture", nb_kind: g.kind, hub, path: f.path, date: f.last_modified || null, url: `${hub}/hub/user-redirect/lab/tree/${f.path.split("/").map(encodeURIComponent).join("/")}` });
     }
   }
+  // Slides and documents (Quarto, R Markdown, Markdown, HTML, PDF, PowerPoint, Word): one per lecture folder, read
+  // from its source and opened as its rendered page. Data and figure folders never show up here.
+  const enc = (p) => p.split("/").map(encodeURIComponent).join("/");
+  for (const d of hubDecks(files, folders, (s.jupyterKinds || {})[courseId] || {})) {
+    const key = `${courseId}:J:${pathKey(d.source.path)}`;
+    out.push({ key, doc_key: key, course_id: courseId, title: d.title, module: "JupyterHub", module_id: "jhub", module_index: 100000,
+      position: i++, type: "HubFile", is_lecture: d.kind === "lecture", nb_kind: d.kind, hub, path: d.source.path, view_path: d.view.path, file_name: d.source.path.split("/").pop(),
+      size: d.size, date: d.date, url: /\.html?$/i.test(d.view.path) || /\.pdf$/i.test(d.view.path) ? `${hub}/hub/user-redirect/files/${enc(d.view.path)}` : `${hub}/hub/user-redirect/lab/tree/${enc(d.view.path)}` });
+  }
+  // lectures first, then homework and labs, then extra material; in folder order inside each
+  const rank = { lecture: 0, assignment: 1, additional: 2 };
+  out.sort((a, b) => (rank[a.nb_kind] ?? 1) - (rank[b.nb_kind] ?? 1) || a.path.localeCompare(b.path, undefined, { numeric: true }));
+  out.forEach((l, k) => (l.position = k));
   return out;
+}
+
+// Files the student added to a course themselves (Lectures › "Content missing? Add it yourself"): the file is in the
+// file store (and backed up to Drive with the others); the list is in myUploads, which syncs.
+async function uploadLectures(courseId) {
+  const { myUploads = {} } = await chrome.storage.local.get("myUploads");
+  return (myUploads[courseId]?.items || []).map((u, i) => ({ key: `${courseId}:U:${u.id}`, doc_key: `${courseId}:U:${u.id}`, course_id: courseId, title: u.title, module: "Added by you", module_id: "mine",
+    module_index: 100001, position: i, type: "Upload", is_lecture: u.kind !== "other", nb_kind: u.kind || "lecture", upload_id: u.id, file_name: u.name, file_type: u.type, size: u.size, date: u.date, url: null }));
+}
+async function ensureUpload(courseId, l, existing) {
+  const file = { id: `up:${l.upload_id}`, url: `upload:${l.upload_id}`, name: l.file_name, type: l.file_type || "", size: l.size || 0 };
+  const version = `${l.upload_id}|${l.size || 0}`;
+  if (existing?.version === version && !existing.analysis?.error) return existing;
+  let analysis;
+  try { analysis = await readFileRemote(file); } catch (e) { analysis = { error: /download failed|fetch/i.test(e.message) ? "This file isn't on this computer and isn't in your Drive backup yet. Add it again." : e.message }; }
+  const doc = { key: docKey(courseId, l), course_id: courseId, kind: "file", title: l.title, module: l.module, version, format: formatOf(file.name, file.type), file,
+    analysis, visual: analysis.error ? true : !!analysis.visual, url: null, upload: true };
+  await lib.putDoc(doc);
+  return doc;
+}
+
+// A lecture written as slides on the hub (Quarto, Markdown, HTML): its slides, and the pictures they show from the
+// lecture's figures folder. A PDF, PowerPoint or Word file is saved like a Canvas file (and attached the same way).
+async function ensureHubFile(courseId, l, existing) {
+  const hub = await checkHub(l.hub);
+  const version = `${l.date || ""}|${l.path}`;
+  if (existing?.version === version && (existing.text || existing.analysis?.text)) return existing;
+  const server = await serverFor(hub);
+  const key = docKey(courseId, l), name = l.path.split("/").pop();
+  if (/\.(pdf|pptx|docx)$/i.test(name)) {
+    const id = `hub:${pathKey(`${hub}|${l.path}`)}`, url = `hubfile:${hub}/${l.path}`;
+    const type = /\.pdf$/i.test(name) ? "application/pdf" : /\.pptx$/i.test(name) ? "application/vnd.openxmlformats-officedocument.presentationml.presentation" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    if (!existing || existing.version !== version) await filecache.putFile({ id, url, name }, await hubApi.readBytes(hub, server, l.path), { name, type });
+    let analysis;
+    try { analysis = await readFileRemote({ id, url, name, type }); } catch (e) { analysis = { error: e.message }; }
+    const doc = { key, course_id: courseId, kind: "file", title: l.title, module: l.module, version, format: formatOf(name, type), file: { id, url, name, size: l.size || 0, type },
+      analysis, visual: analysis.error ? true : !!analysis.visual, url: l.url, hub, path: l.path };
+    await lib.putDoc(doc);
+    return doc;
+  }
+  const [r] = await hubApi.readFiles(hub, server, [l.path], 30e6);
+  if (!r || r.skipped || typeof r.content !== "string") throw new Error(`Couldn't read ${l.path} on JupyterHub${r?.skipped ? ` (${r.skipped})` : ""}.`);
+  const analysis = await analyzeFile(new TextEncoder().encode(r.content).buffer, { name, mime: "" });
+  // pictures the slides show (figures/plot.png), read from the hub: at most 12, 6 MB in all
+  const figures = [];
+  if (/\.(qmd|rmd|md|markdown)$/i.test(name)) {
+    const dir = l.path.includes("/") ? l.path.slice(0, l.path.lastIndexOf("/")) : "";
+    const resolve = (p) => { const parts = (dir ? dir.split("/") : []); for (const seg of p.replace(/^\.\//, "").split("/")) { if (seg === "..") parts.pop(); else if (seg && seg !== ".") parts.push(seg); } return parts.join("/"); };
+    const wanted = [];
+    markdownSlides(r.content).pages.forEach((p) => p.imageFiles.forEach((src) => { if (/\.(png|jpe?g|gif|webp)$/i.test(src) && !wanted.some((w) => w.src === src)) wanted.push({ src, slide: p.n }); }));
+    let bytes = 0;
+    for (const w of wanted.slice(0, 12)) {
+      try {
+        const buf = await hubApi.readBytes(hub, server, resolve(w.src), 3e6);
+        if (bytes + buf.byteLength > 6e6) break;
+        bytes += buf.byteLength;
+        const u8 = new Uint8Array(buf); let bin = ""; for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+        const ext = w.src.split(".").pop().toLowerCase(), mime = ext === "jpg" ? "image/jpeg" : `image/${ext}`;
+        figures.push({ name: `${l.title} - slide ${w.slide} - ${w.src.split("/").pop()}`, url: `data:${mime};base64,${btoa(bin)}`, size: buf.byteLength });
+      } catch { /* a missing picture doesn't stop the lecture */ }
+    }
+  }
+  const doc = { key, course_id: courseId, kind: "deck", title: l.title, module: l.module, version, text: analysis.text || "", slides: analysis.pageCount || 0,
+    unit: (analysis.unit || "Slide").toLowerCase(), figures, url: l.url, hub, path: l.path, visual: figures.length > 0 || !!analysis.visual, analysis: { pageCount: analysis.pageCount, unit: analysis.unit } };
+  await lib.putDoc(doc);
+  return doc;
 }
 /** Homework notebooks (folders sorted as assignments): problem text and data descriptions, for the study plan. */
 async function hubHomework(courseId) {
@@ -649,6 +745,8 @@ async function ensureLecture(c, courseId, l) {
   const existing = await lib.getDoc(key);
 
   if (l.type === "Notebook") return ensureNotebook(courseId, l, existing);
+  if (l.type === "HubFile") return ensureHubFile(courseId, l, existing);
+  if (l.type === "Upload") return ensureUpload(courseId, l, existing);
   if (l.type === "Video") {
     if (existing?.text) return existing;
     const caps = await vids.panoptoCaptions(l.host, [l.video_id]);
@@ -1006,8 +1104,7 @@ const actions = {
   // Canvas handing the file over again later.
   async FILES_BACKUP({ max = 25 } = {}) {
     const { snapshot } = await chrome.storage.local.get("snapshot");
-    const lib = await import("./lib/library.js");
-    const fc = await import("./lib/filecache.js");
+    const fc = filecache;
     let saved = 0, tried = 0;
     for (const c of snapshot?.courses || []) {
       for (const d of await lib.docsForCourse(c.id).catch(() => [])) {
@@ -1233,6 +1330,38 @@ const actions = {
     return { ready: gsync.oauthReady(), account: syncAccount, state: syncState };
   },
   async SYNC_SIGN_IN() { const account = await gsync.signIn(); const r = await gsync.syncNow(); driveBackupSoon(10e3); return { account, state: r }; },
+  // Another extension themes Canvas (content/probe.js + look.js): remembered for the notice on Home.
+  async OTHER_THEME({ names = [], ours = false, kept = false }) {
+    const { otherTheme } = await chrome.storage.local.get("otherTheme");
+    const key = [...names].sort().join(", ");
+    if (otherTheme?.key === key && otherTheme.ours === ours && otherTheme.kept === kept && Date.now() - otherTheme.at < 864e5) return true;
+    await chrome.storage.local.set({ otherTheme: { key, names: [...names].sort(), ours, kept, at: Date.now() } });
+    return true;
+  },
+  // ---------- Report a problem ----------
+  // An error from CampusPilot's own scripts on a Canvas page (content/probe.js).
+  async LOG_ERROR({ where = "canvas", msg = "", stack = "" }) { await logError(String(where).slice(0, 60), { message: msg, stack }); return true; },
+  // The Canvas tab the student was most likely on: the active one, else the most recently used.
+  async CANVAS_STATE() {
+    const tab = await canvasTab();
+    if (!tab) return { found: false };
+    const shape = await chrome.tabs.sendMessage(tab.id, { type: "CP_PROBE" }, { frameId: 0 }).catch(() => null);
+    return { found: true, tabId: tab.id, active: !!tab.active, ...(shape || { probe: "no answer (CampusPilot doesn't run on this page, or the tab needs a reload)" }) };
+  },
+  // "Try this page without CampusPilot": one reload with CampusPilot's Canvas changes off, then back on.
+  async CANVAS_OFF_TEST({ tabId }) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) throw new Error("That Canvas tab is closed. Open the page again and try once more.");
+    await chrome.storage.local.set({ cpPause: { until: Date.now() + 120e3, host: new URL(tab.url).host } });
+    await chrome.tabs.reload(tabId);
+    await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    return true;
+  },
+  async CANVAS_OFF_END({ tabId, reload = true }) {
+    await chrome.storage.local.remove("cpPause");
+    if (reload && tabId) await chrome.tabs.reload(tabId).catch(() => {});
+    return true;
+  },
   async DRIVE_FILES_INFO() { const m = await gsync.driveFiles(); return { count: m.size, bytes: [...m.values()].reduce((a, f) => a + f.size, 0) }; },
   async DRIVE_FILES_CLEAR() { await gsync.clearDriveFiles(); return true; },
   async SYNC_SIGN_OUT() { await gsync.signOut(); return true; },
@@ -1337,12 +1466,13 @@ const actions = {
     try {
       await progress({ label: `Looking for exam dates in ${course?.code || "the course"}` });
       const info = await c.course(courseId);
-      if (info.syllabus_body) texts.push({ name: "Syllabus page", text: stripHtml(info.syllabus_body) });
-      const { sources } = await c.syllabusSources(courseId, info.syllabus_body || "");
+      const { sources } = await syllabusSources(c, courseId, info.syllabus_body || "");
+      // the syllabus file first (the Syllabus page is often just a pointer to it), then the page
       for (const src of sources.slice(0, 4)) {
         if (src.kind === "page") texts.push({ name: src.name, text: src.text });
         else { try { texts.push({ name: src.name, text: (await readFileRemote(src.file)).text }); } catch { /* unreadable file: skip */ } }
       }
+      if (info.syllabus_body) texts.push({ name: "Syllabus page", text: stripHtml(info.syllabus_body) });
       const sched = await c.optional(`/courses/${courseId}/pages`, { search_term: "schedule", per_page: 5 }).catch(() => null);
       for (const p of (sched || []).slice(0, 3)) {
         const pg = await c.optional(`/courses/${courseId}/pages/${encodeURIComponent(p.url)}`, {}, { all: false }).catch(() => null);
@@ -1454,6 +1584,66 @@ const actions = {
     await progress(null);
     return out;
   },
+  // Class times, one course at a time (several at once): the syllabus FILE itself goes along (a PDF keeps its tables),
+  // with any page about the course staff, office hours or sections, and the student's Canvas sections, so the right
+  // section is picked. One careful request per course. Results go straight onto the Study schedule.
+  async CLASS_TIMES_FIND({ courseIds }) {
+    const c = await client();
+    const { snapshot } = await chrome.storage.local.get("snapshot");
+    const groupsP = c.optional("/users/self/groups", { context_type: "Course", per_page: 100 }).catch(() => []);
+    const one = async (courseId) => {
+      const course = snapshot?.courses.find((x) => x.id === courseId);
+      const meta = { id: courseId, name: course?.name || String(courseId), code: course?.code || "" };
+      try {
+        const info = await c.course(courseId).catch(() => ({}));
+        const { sources } = await syllabusSources(c, courseId, info.syllabus_body || "");
+        const files = [], texts = [];
+        const file = sources.find((x) => x.kind === "file");
+        if (file) {
+          const f = file.file;
+          if (/pdf/i.test(f.type || "") || /\.pdf$/i.test(f.name || "")) files.push({ url: f.url, name: f.name, size: f.size, id: f.id, type: f.type });
+          else { try { texts.push(`## ${f.name}\n${(await readFileRemote(f)).text.slice(0, 30000)}`); } catch { /* unreadable */ } }
+        }
+        for (const src of sources.filter((x) => x.kind === "page").slice(0, 2)) texts.push(`## ${src.name}\n${String(src.text).slice(0, 15000)}`);
+        if (info.syllabus_body) texts.push(`## Syllabus page\n${stripHtml(info.syllabus_body).slice(0, 15000)}`);
+        const front = await c.optional(`/courses/${courseId}/front_page`, {}, { all: false }).catch(() => null);
+        if (front?.body && !front.locked_for_user) texts.push(`## Course home page\n${stripHtml(front.body).slice(0, 10000)}`);
+        const seen = new Set();
+        for (const term of ["office hours", "staff", "instructor", "teaching", "section", "contact", "course info", "logistics"]) {
+          const list = await c.optional(`/courses/${courseId}/pages`, { search_term: term, per_page: 5 }).catch(() => null);
+          for (const p of (list || []).slice(0, 2)) {
+            if (seen.has(p.url)) continue; seen.add(p.url);
+            const pg = await c.optional(`/courses/${courseId}/pages/${encodeURIComponent(p.url)}`, {}, { all: false }).catch(() => null);
+            if (pg?.body && !pg.locked_for_user) texts.push(`## ${pg.title}\n${stripHtml(pg.body).slice(0, 10000)}`);
+          }
+        }
+        const canvas = await canvasPlacement(c, courseId, course, groupsP).catch(() => null);
+        meta.canvas = canvas;
+        if (!files.length && !texts.join("").trim()) return { meta, found: null, noText: true };
+        const prompt = classTimesPrompt([{ id: courseId, name: meta.name, text: (files.length ? `(The syllabus "${files[0].name}" is attached: read all of it, including its tables.)\n\n` : "") + texts.join("\n\n"), canvas }]);
+        const rec = await aiKey();
+        const parts = files.length ? await aiFiles(files, rec.key, { save: (f) => actions.FILE_SAVE({ file: f }) }) : [];
+        const reply = (await aiGenerate([{ role: "user", parts: [...parts, { text: prompt }] }], { kind: "careful", noLite: true, strict: true, json: true, system: "Reply with JSON only: no code fences and nothing before or after it. Use exactly the shape the request shows inside its code block." })).text;
+        return { meta, found: parseSchedule(reply, [meta]) };
+      } catch (e) { return { meta, error: e.message }; }
+    };
+    const results = [];
+    const ids = [...courseIds];
+    const lanes = Array.from({ length: Math.min(3, ids.length) }, async () => { while (ids.length) results.push(await one(ids.shift())); });
+    await progress({ label: "Finding your class times" });
+    try { await Promise.all(lanes); } finally { await progress(null); }
+    const { week: w0 } = await chrome.storage.local.get("week");
+    let week = { ...emptyWeek(), ...(w0 || {}) };
+    const found = {};
+    for (const r of results) if (r.found?.[r.meta.id]) found[r.meta.id] = { ...r.found[r.meta.id], ...(r.meta.canvas ? { canvas: r.meta.canvas } : {}) };
+    week = mergeClasses(week, found);
+    for (const r of results) if (r.meta.canvas) week = applyCanvasGroups(week, r.meta.id, r.meta.canvas);
+    const missing = results.filter((r) => !found[r.meta.id]?.meetings?.length && !week.classes?.[r.meta.id]?.meetings?.length);
+    week.lastFind = { at: Date.now(), missing: missing.map((r) => ({ id: r.meta.id, noText: !!r.noText, skipped: !r.found, error: r.error || null })) };
+    await chrome.storage.local.set({ week: { ...week, at: Date.now() } });
+    return { got: results.length - missing.length, missing: missing.map((r) => r.meta.code || r.meta.name), steps: sectionSteps(week, courseIds).length };
+  },
+
   // Canvas calendar page: CampusPilot's study time, planned work and class times for the dates shown (drawn on the
   // page only; nothing is written to Canvas).
   async CAL_OVERLAY({ from, to }) {
@@ -1469,11 +1659,12 @@ const actions = {
     const items = await weekItems(today, to);
     const hasPlan = items.some((e) => e.kind === "plan");
     const now = Date.now();
-    const events = items.filter((e) => e.kind === "class" || e.kind === "plan" || (e.kind === "study" && !hasPlan))
+    // study time left after the plan's sittings (weekItems takes the sittings out) goes along as "Free study time"
+    const events = items.filter((e) => e.kind === "class" || e.kind === "plan" || e.kind === "study")
       .filter((e) => Date.parse(`${e.date}T${e.end}:00`) > now)
-      .map((e) => ({ summary: e.kind === "study" ? "Study time" : e.kind === "plan" ? `Study: ${e.title}` : e.title, location: e.sub || "",
+      .map((e) => ({ summary: e.kind === "study" ? (hasPlan ? "Free study time" : "Study time") : e.kind === "plan" ? `Study: ${e.title}` : e.title, location: e.sub || "",
         start: `${e.date}T${e.start}:00`, end: `${e.date}T${e.end}:00`, colorId: e.kind === "class" ? "8" : "10", quiet: e.kind === "class",
-        description: e.kind === "class" ? "Class time from My week" : "From your CampusPilot study plan" }));
+        description: e.kind === "class" ? "Class time from your CampusPilot Study schedule" : "From your CampusPilot study plan" }));
     const n = await gcal.replaceEvents("week", events, Intl.DateTimeFormat().resolvedOptions().timeZone);
     await chrome.storage.local.set({ gcalWeekAt: Date.now() });
     return { count: n };
@@ -1493,7 +1684,7 @@ const actions = {
     return { checked: stale.length };
   },
   // Every course's upcoming exams (cached; with the student's own additions and removals).
-  async ALL_EXAMS() {
+  async ALL_EXAMS({ past = false } = {}) {
     const { exams = {}, examEdits = {}, snapshot } = await chrome.storage.local.get(["exams", "examEdits", "snapshot"]);
     const s = await settings();
     const hidden = new Set(s.hiddenCourses || []);
@@ -1502,7 +1693,7 @@ const actions = {
       if (hidden.has(c.id)) continue;
       out.push(...applyExamEdits(c.id, exams[c.id]?.list || [], examEdits[c.id]).map((e) => ({ ...e, courseId: c.id, course: c.code || c.name })));
     }
-    return out.filter((e) => Date.parse(e.date) > Date.now() - 864e5).sort((a, b) => a.date.localeCompare(b.date));
+    return out.filter((e) => past || Date.parse(e.date) > Date.now() - 864e5).sort((a, b) => a.date.localeCompare(b.date));
   },
 
   // ---------- Gradescope (the student's own work, through their Gradescope login) ----------
@@ -1600,7 +1791,7 @@ const actions = {
     if (data.syllabus.trim()) data.checked.push({ name: "Syllabus page", found: 0 });
     try {
       await progress({ label: "Looking for your syllabus" });
-      const { sources, notes } = await c.syllabusSources(courseId, html);
+      const { sources, notes } = await syllabusSources(c, courseId, html);
       data.checked.push(...notes);
       for (const src of sources.slice(0, 10)) {
         let text = src.text;
@@ -1622,10 +1813,9 @@ const actions = {
   async SYLLABUS_FOR_AI({ courseId }) {
     const c = await client();
     const course = await c.course(courseId);
-    const { sources } = await c.syllabusSources(courseId, course.syllabus_body || "");
+    const { sources } = await syllabusSources(c, courseId, course.syllabus_body || "");
     const texts = [], files = [];
     const tab = stripHtml(course.syllabus_body || "");
-    if (tab.trim()) texts.push({ name: "Syllabus page", text: tab.slice(0, 40000) });
     for (const src of sources.slice(0, 4)) {
       if (src.kind === "page") { texts.push({ name: src.name, text: src.text.slice(0, 40000) }); continue; }
       let a = null;
@@ -1633,7 +1823,37 @@ const actions = {
       if (a && !a.needsFile && (a.text || "").length > 300) texts.push({ name: src.name, text: a.text.slice(0, 60000) });
       else files.push({ url: src.file.url, name: src.file.name, size: src.file.size });
     }
+    if (tab.trim()) texts.push({ name: "Syllabus page", text: tab.slice(0, 40000) });
     return { course: course.name, texts, files };
+  },
+
+  // The syllabus FILE, wherever it lives (linked from the Syllabus page, in a module, in Files); the Syllabus page
+  // only when there's no file. The student's own pick always wins (Syllabus ⋯ › Choose the syllabus file).
+  async SYLLABUS_FILE({ courseId, refresh = false }) {
+    const s = await settings();
+    const base = String(s.canvasUrl || "").replace(/\/$/, "");
+    const pick = (s.syllabusPick || {})[courseId];
+    if (pick?.id) return { kind: "file", id: pick.id, name: pick.name, url: `${base}/courses/${courseId}/files/${pick.id}`, picked: true };
+    const { syllabusFile = {} } = await chrome.storage.local.get("syllabusFile");
+    const hit = syllabusFile[courseId];
+    if (!refresh && hit && Date.now() - hit.at < 3 * 864e5) return hit.r;
+    const c = await client();
+    const course = await c.course(courseId).catch(() => null);
+    const { sources } = await c.syllabusSources(courseId, course?.syllabus_body || "").catch(() => ({ sources: [] }));
+    const f = sources.find((x) => x.kind === "file");
+    const r = f ? { kind: "file", id: f.file.id, name: f.file.name, url: `${base}/courses/${courseId}/files/${f.file.id}`, via: f.via }
+      : { kind: "page", url: `${base}/courses/${courseId}/assignments/syllabus`, empty: !stripHtml(course?.syllabus_body || "").trim() };
+    syllabusFile[courseId] = { at: Date.now(), r };
+    await chrome.storage.local.set({ syllabusFile });
+    return r;
+  },
+  // Files the student can pick as the syllabus: documents, syllabus-named ones first.
+  async SYLLABUS_CHOICES({ courseId }) {
+    const c = await client();
+    const files = (await c.files(courseId).catch(() => [])) || [];
+    return files.filter((f) => !f.locked_for_user && (/pdf|wordprocessing|msword|text\/plain/i.test(f["content-type"] || "") || /\.(pdf|docx?|txt)$/i.test(f.display_name || "")))
+      .map((f) => ({ id: f.id, name: f.display_name, at: f.updated_at || f.created_at || "" }))
+      .sort((a, b) => (/syllab/i.test(b.name) - /syllab/i.test(a.name)) || String(b.at).localeCompare(String(a.at))).slice(0, 80);
   },
 
   async SHOW_DOWNLOAD({ id }) { chrome.downloads.show(id); return true; },
@@ -1653,11 +1873,24 @@ const actions = {
     return true;
   },
 
+  // ---------- curating (lib/curator.js) ----------
+  // A lecture the student opened: its practice is made first.
+  async CURATE_FRONT({ courseId, lecture }) { return curator.front(courseId, lecture); },
+  // More rounds for a lecture the student is working on (next rounds ahead, fresh questions for items they've seen).
+  async CURATE_ADD({ jobs = [], front = false }) { return curator.addJobs(jobs, { front }); },
+  async CURATE_DROP({ key }) { await curator.dropLecture(key); return true; },
+  async CURATE_REFRESH({ force = true } = {}) { curator.forgetLectures(); await curator.refresh({ force }); return true; },
+  async CURATE_SUMMARY() { return curator.summary(); },
+  // Study plan: assignments whose time isn't estimated yet (or whose due date changed) are sized in the background.
+  async PLAN_SIZES({ refs = [] }) { return curator.sizeAssignments(refs); },
+
   async LECTURES({ courseId }) {
-    const list = await (await client()).lectures(courseId);
+    const c = await client();
+    const list = await expandLinkPages(c, courseId, await c.lectures(courseId));
+    await fillFileTypes(c, list);
     const { seenLectures = [] } = await chrome.storage.local.get("seenLectures");
     const docs = Object.fromEntries((await lib.docsForCourse(courseId).catch(() => [])).map((d) => [d.key, d]));
-    return [...list, ...(await hubLectures(courseId))].map((l) => {
+    return [...list, ...(await hubLectures(courseId)), ...(await uploadLectures(courseId))].map((l) => {
       const d = docs[l.doc_key];
       return {
         ...l, is_new: !seenLectures.includes(l.key),
@@ -1668,12 +1901,18 @@ const actions = {
   },
 
   // The start of each item's text (to sort it): read once, kept in the library (so setting it up later is quicker).
+  // The text of one item (a practice exam whose format is read for "Practice exam › Like …").
+  async LECTURE_TEXT({ courseId, lecture, max = 14000 }) {
+    if (!lecture || (lecture.type === "File" && (lecture.size || 0) > 40e6) || !studyable(lecture)) return { text: "" };
+    const d = await ensureLecture(await client(), courseId, lecture);
+    return { text: String(d?.text || "").replace(/[ \t]+/g, " ").trim().slice(0, Math.min(40000, max)) };
+  },
   async LECTURE_SNIPPETS({ courseId, lectures = [] }) {
     const c = await client();
     const out = [];
     for (const l of lectures.slice(0, 20)) {
       try {
-        if (l.type === "File" && (l.size || 0) > 40e6) { out.push(null); continue; }
+        if ((l.type === "File" && (l.size || 0) > 40e6) || !studyable(l)) { out.push(null); continue; }
         const d = await ensureLecture(c, courseId, l);
         out.push({ text: String(d?.text || "").replace(/\s+/g, " ").trim().slice(0, 1500), pages: d?.analysis?.pageCount || d?.cells || null, unit: d?.analysis?.unit || null });
       } catch { out.push(null); }
@@ -1895,17 +2134,8 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener(() => {}); // the panel's heartbeat
   port.onDisconnect.addListener(() => { panelPorts.delete(port); setTimeout(() => maybeWorker().catch(() => {}), 1500); });
 });
-async function maybeWorker() {
-  if (panelPorts.size) return;
-  const st = await chrome.storage.local.get(["aiPending", "aiQueueRun", "aiQueue", "settings"]);
-  if (st.settings?.aiProvider !== "gemini-key") return; // only Gemini runs without the student pressing Send
-  const busy = !!st.aiPending?.direct || !!(st.aiQueueRun && (st.aiQueue || []).length);
-  if (!busy) return;
-  const { workerTab } = await chrome.storage.session.get("workerTab");
-  if (workerTab && (await chrome.tabs.get(workerTab).catch(() => null))) return;
-  const t = await chrome.tabs.create({ url: chrome.runtime.getURL("sidepanel/sidepanel.html?worker=1"), pinned: true, active: false });
-  await chrome.storage.session.set({ workerTab: t.id });
-}
+// Curating runs here in the background now (lib/curator.js), so no hidden panel tab is opened when the panel closes.
+async function maybeWorker() { await closeWorker(); }
 async function closeWorker() {
   const { workerTab } = await chrome.storage.session.get("workerTab");
   if (!workerTab) return;
@@ -1944,19 +2174,124 @@ chrome.runtime.onInstalled.addListener(async () => {
   if (s.cardBadges === false) await actions.SAVE_SETTINGS({ cardBadges: true, look: { ...(s.look || {}), showGrade: false, showDue: false } });
 });
 
-// Video speed also runs inside lecture-video players on other sites: the school's Panopto site, and
-// (if the student allows it) YouTube and Kaltura. Those scripts are registered only for sites with permission.
-const MORE_VIDEO_ORIGINS = ["https://www.youtube.com/*", "https://www.youtube-nocookie.com/*", "https://*.kaltura.com/*"];
+// What kind of file each module item is (an .mp3 isn't study material, a PDF is): courses that hide their Files page
+// don't say in the module list, so each unknown file is looked up once and remembered (fileMeta).
+// A lecture is the actual file, not the Canvas item that points to it. A Canvas page that's mostly links to files
+// ("Slides for this week: Lecture 3, Lecture 4") is never studied itself: each file it links becomes its own lecture,
+// in the page's module, so questions point to the real file and slide. Lecture files that only sit in Files (no
+// module) are listed too. A file reached two ways counts once. Pages are read once per change (cached by version).
+const LINKED_LECTURE = /\b(lecture|lec\.?\s*\d|class\s*\d|slides?|notes|week\s*\d|session\s*\d|chapter|ch\.?\s*\d|unit\s*\d|topic)\b/i;
+async function expandLinkPages(c, courseId, list) {
+  const { pageLinks = {} } = await chrome.storage.local.get("pageLinks"); // { "course:page": { v, links: [file info], rest } }
+  const pages = await c.pagesList(courseId).catch(() => []);
+  const version = Object.fromEntries((pages || []).map((p) => [p.url, p.updated_at || p.created_at || ""]));
+  let changed = false;
+  const out = [], haveFile = new Set(list.filter((l) => l.type === "File" && l.file_id).map((l) => Number(l.file_id)));
+  const seenFile = new Set();
+  const base = String((await settings()).canvasUrl || "").replace(/\/$/, "");
+  const fileItem = (f, { module, module_id, module_index, order, via, title }) => ({
+    key: `${courseId}:file:${f.id}`, course_id: courseId, module, module_id, module_index, title: title || String(f.display_name || "").replace(/\.[a-z0-9]{2,5}$/i, ""),
+    type: "File", page_url: null, file_id: f.id, file_type: f["content-type"] || null, file_name: f.display_name || null,
+    url: `${base}/courses/${courseId}/files/${f.id}`, doc_key: `${courseId}:F:${f.id}`, date: f.created_at || null, order,
+    is_lecture: LINKED_LECTURE.test(title || f.display_name || "") || LINKED_LECTURE.test(module || ""), via,
+  });
+  for (const l of list) {
+    if (l.type === "File") {
+      if (seenFile.has(Number(l.file_id))) continue; // the same file in two modules: once
+      seenFile.add(Number(l.file_id));
+      out.push(l); continue;
+    }
+    if (l.type !== "Page") { out.push(l); continue; }
+    const ck = `${courseId}:${l.page_url}`, v = version[l.page_url] || "";
+    let info = pageLinks[ck];
+    if (!info || info.v !== v) {
+      const p = await c.page(courseId, l.page_url).catch(() => null);
+      const body = p?.body || "";
+      // links to files (not pictures shown in the page), with their link text
+      const links = [];
+      for (const m of body.matchAll(/<a\b[^>]*href="[^"]*\/files\/(\d+)[^"]*"[^>]*>([\s\S]*?)<\/a>/gi)) {
+        const id = Number(m[1]);
+        if (!links.some((x) => x.id === id)) links.push({ id, text: stripHtml(m[2]).trim().slice(0, 140) });
+      }
+      const all = stripHtml(body).replace(/\s+/g, " ").trim();
+      const linkText = links.reduce((a, x) => a + x.text.length, 0);
+      const metas = [];
+      for (const x of links.slice(0, 40)) {
+        const f = await c.file(x.id).catch(() => null);
+        if (f) metas.push({ id: f.id, display_name: f.display_name, "content-type": f["content-type"], created_at: f.created_at, locked_for_user: !!f.locked_for_user, text: x.text });
+      }
+      info = { v, links: metas, rest: Math.max(0, all.length - linkText) };
+      pageLinks[ck] = info; changed = true;
+    }
+    // mostly links: a page whose own text is short next to what it links to
+    const hub = info.links.length >= 2 ? info.rest < 600 || info.rest < info.links.length * 150 : info.links.length === 1 && info.rest < 250;
+    if (!hub) { out.push(l); continue; }
+    out.push({ ...l, link_hub: true });
+    let k = 0;
+    for (const f of info.links) {
+      const x = f;
+      if (haveFile.has(x.id) || seenFile.has(x.id) || f.locked_for_user) continue;
+      seenFile.add(x.id);
+      out.push(fileItem(f, { module: l.module, module_id: l.module_id, module_index: l.module_index, order: l.order + (++k) / 100, via: l.title, title: x.text && !/^(here|link|slides?|pdf|download|click here)$/i.test(x.text) ? x.text : null }));
+    }
+  }
+  // lecture files only in Files (not in any module or linked page)
+  const files = await c.files(courseId).catch(() => []);
+  for (const f of files || []) {
+    if (seenFile.has(Number(f.id)) || haveFile.has(Number(f.id)) || f.locked_for_user || f.hidden_for_user) continue;
+    if (!LINKED_LECTURE.test(f.display_name || "")) continue;
+    if (!/pdf|presentation|powerpoint|wordprocessing|msword/i.test(f["content-type"] || "") && !/\.(pdf|pptx|docx)$/i.test(f.display_name || "")) continue;
+    seenFile.add(Number(f.id));
+    out.push(fileItem(f, { module: "Files", module_id: null, module_index: 999, order: 999000, via: "Files" }));
+  }
+  if (changed) {
+    const keep = Object.entries(pageLinks).slice(-3000);
+    await chrome.storage.local.set({ pageLinks: Object.fromEntries(keep) });
+  }
+  return out.sort((a, b) => (Date.parse(b.date || 0) - Date.parse(a.date || 0)) || (b.order - a.order));
+}
+
+// Where the syllabus is: the file the student picked first (Syllabus ⋯ › Choose the syllabus file), then what
+// CampusPilot found, syllabus files ahead of pages (lib/canvas.js › rankSyllabusSources).
+async function syllabusSources(c, courseId, html) {
+  const r = await c.syllabusSources(courseId, html);
+  const pick = ((await settings()).syllabusPick || {})[courseId];
+  if (pick?.id) {
+    const f = await c.file(pick.id).catch(() => null);
+    if (f && !f.locked_for_user) r.sources = [{ kind: "file", name: f.display_name, via: "picked by you", file: { id: f.id, name: f.display_name, url: f.url, size: f.size, type: f["content-type"] || "" } }, ...r.sources.filter((x) => x.file?.id !== f.id)];
+  }
+  return r;
+}
+
+async function fillFileTypes(c, list) {
+  const { fileMeta = {} } = await chrome.storage.local.get("fileMeta");
+  let changed = false, asked = 0;
+  for (const l of list) {
+    if (l.type !== "File" || l.file_type || !l.file_id) continue;
+    let m = fileMeta[l.file_id];
+    if (!m && asked < 60) {
+      asked++;
+      const f = await c.file(l.file_id).catch(() => null);
+      m = { type: f?.["content-type"] || "", name: f?.display_name || f?.filename || "", at: Date.now() };
+      if (f) { fileMeta[l.file_id] = m; changed = true; }
+    }
+    if (m) { l.file_type = m.type || null; l.file_name = m.name || l.file_name || null; }
+  }
+  if (changed) {
+    const keep = Object.entries(fileMeta).sort((a, b) => (b[1].at || 0) - (a[1].at || 0)).slice(0, 5000);
+    await chrome.storage.local.set({ fileMeta: Object.fromEntries(keep) });
+  }
+}
+
+// Video speed also runs on other websites (lecture-video players, YouTube, audio files) once the student allows
+// every website: registered only while that permission is there.
 async function syncSpeedScripts() {
   const s = await settings();
   const want = [];
-  if (s.videoSpeedOn !== false) {
-    if (s.videoHost && (await chrome.permissions.contains({ origins: [`https://${s.videoHost}/*`] }).catch(() => false))) want.push(`https://${s.videoHost}/*`);
-    for (const o of MORE_VIDEO_ORIGINS) if (s.videoSpeedMore && (await chrome.permissions.contains({ origins: [o] }).catch(() => false))) want.push(o);
-    if (s.videoSpeedEverywhere) {
-      for (const o of ["https://*/*", "http://*/*"]) if (await chrome.permissions.contains({ origins: [o] }).catch(() => false)) want.push(o);
-      if (await chrome.extension.isAllowedFileSchemeAccess().catch(() => false)) want.push("file:///*");
-    }
+  // Home › "Video speed": one switch, on every website (Canvas has it built in when the switch is on).
+  if (s.videoSpeedOn === true) {
+    for (const o of ["https://*/*", "http://*/*"]) if (await chrome.permissions.contains({ origins: [o] }).catch(() => false)) want.push(o);
+    if (await chrome.extension.isAllowedFileSchemeAccess().catch(() => false)) want.push("file:///*");
   }
   const existing = await chrome.scripting.getRegisteredContentScripts({ ids: ["sp-speed"] }).catch(() => []);
   if (existing.length) await chrome.scripting.unregisterContentScripts({ ids: ["sp-speed"] }).catch(() => {});
@@ -1972,6 +2307,18 @@ chrome.runtime.onStartup?.addListener(() => syncSpeedScripts());
 chrome.runtime.onInstalled.addListener(() => syncSpeedScripts());
 // A brand-new install gets the first-run tour in the panel (sidepanel/tour.js); updates don't.
 chrome.runtime.onInstalled.addListener((d) => { if (d.reason === "install") chrome.storage.local.set({ freshInstall: true }); });
+// 6.5.1: the Dim and Paper themes are gone (Dim → Dark, Paper → Canvas's own look), and video speed control is one
+// switch on Home that works on every website. Students who already had it on every website keep it on.
+chrome.runtime.onInstalled.addListener(async (d) => {
+  if (d.reason !== "update" || !d.previousVersion || !/^([0-5]\.|6\.[0-4]\.|6\.5\.0$)/.test(d.previousVersion)) return;
+  const s = await settings();
+  const patch = {};
+  const t = s.look?.theme;
+  if (t === "dim" || t === "paper") patch.look = { ...s.look, theme: t === "dim" ? "dark" : "default" };
+  if (s.look?.withOthers != null) patch.look = { ...(patch.look || s.look), withOthers: undefined };
+  patch.videoSpeedOn = !!(s.videoSpeedEverywhere && s.videoSpeedOn !== false);
+  await actions.SAVE_SETTINGS(patch);
+});
 
 // Sync every 30 minutes, and shortly after anything worth syncing changes on this computer.
 chrome.alarms.create("gsync", { periodInMinutes: 30 });
@@ -2019,7 +2366,7 @@ function gcalWeekSoon() {
 chrome.storage.local.onChanged.addListener((ch) => {
   if (ch.settings) {
     const o = ch.settings.oldValue || {}, n = ch.settings.newValue || {};
-    if (o.videoHost !== n.videoHost || o.videoSpeedOn !== n.videoSpeedOn || o.videoSpeedMore !== n.videoSpeedMore || o.videoSpeedEverywhere !== n.videoSpeedEverywhere) syncSpeedScripts();
+    if (o.videoHost !== n.videoHost || o.videoSpeedOn !== n.videoSpeedOn) syncSpeedScripts();
   }
   // Plan pieces without their own time get stamped when they change here (so the newest copy wins when syncing).
   const stamp = gsync.STAMPED.filter((k) => k in ch);
@@ -2028,7 +2375,13 @@ chrome.storage.local.onChanged.addListener((ch) => {
     chrome.storage.local.set({ syncStamps });
   });
   if (["week", "plan", "planDay", "planDone"].some((k) => k in ch)) gcalWeekSoon();
-  if (!["settings", "ledger", "gl", "examEdits", "lectureTopics", "studyLog", "checklists", "itemStats", "week", ...gsync.PLAN_KEYS].some((k) => k in ch)) return;
+  // Turned-in work that came back from Drive (a reinstall, the other computer): mark it on the to-do list now.
+  if (ch.gsSubmitted && gsync.isApplying()) chrome.storage.local.get(["snapshot", "gsSubmitted"]).then(async ({ snapshot, gsSubmitted = {} }) => {
+    if (!snapshot) return;
+    gs.applyTurnedIn(snapshot, gsSubmitted); gs.applyMarked(snapshot, (await settings()).doneItems);
+    await chrome.storage.local.set({ snapshot }); await updateBadge(snapshot);
+  }).catch(() => {});
+  if (!["settings", "ledger", "gl", "examEdits", "lectureTopics", "studyLog", "checklists", "itemStats", "week", ...gsync.PLAN_KEYS, ...gsync.FOUND_KEYS].some((k) => k in ch)) return;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => gsync.syncNow().catch(() => {}), 20e3);
 });
@@ -2057,48 +2410,27 @@ async function weekItems(from, to) {
     for (const c of [...days.today.map((x) => ({ ...x, date: ymd(new Date()) })), ...days.later])
       if (c.date >= from && c.date <= to) out.push({ date: c.date, start: c.start, end: c.end, kind: "plan", title: c.title, done: !!c.done, color: color(c.ref.split(":")[1]) });
   }
-  return out;
+  // A planned sitting replaces the study time it uses (never drawn on top of it); what's left is free study time.
+  const plans = out.filter((e) => e.kind === "plan");
+  if (!plans.length) return out;
+  const rest = out.filter((e) => e.kind !== "study");
+  for (const e of out.filter((x) => x.kind === "study")) {
+    const cuts = plans.filter((p) => p.date === e.date);
+    for (const piece of freeStudy([e], cuts)) rest.push({ ...piece, title: "Free study time" });
+  }
+  return rest;
 }
 
 // New lectures join the "For your AI" list (courses where the student uses lecture mastery; same rules as the
 // panel: only lectures posted after they started, never ones they removed). Runs with the regular refresh.
-async function newLecturesToList(s) {
-  const { checklists = {}, aiQueue = [], aiQueueSkip = [], aiQueueChecked = 0, snapshot } = await chrome.storage.local.get(["checklists", "aiQueue", "aiQueueSkip", "aiQueueChecked", "snapshot"]);
-  if (Date.now() - aiQueueChecked < 3 * 3600e3) return;
-  await chrome.storage.local.set({ aiQueueChecked: Date.now() });
-  const queued = new Set(aiQueue.map((j) => `${j.kind}:${j.lecture?.key || ""}`));
-  const add = [];
-  for (const c of snapshot?.courses || []) {
-    if ((s.hiddenCourses || []).includes(c.id)) continue;
-    const set = (s.autoChecklist || {})[c.id];
-    const first = Object.values(checklists).filter((r) => String(r.courseId) === String(c.id)).map((r) => r.at || 0).sort((a, b) => a - b)[0];
-    const auto = set ? (set.on ? set : null) : first ? { since: new Date(first).toISOString() } : null;
-    if (!auto) continue;
-    const list = await actions.LECTURES({ courseId: c.id }).catch(() => []);
-    // Notebooks change date whenever they're edited, so a notebook is "new" only the first time it shows up.
-    const { nbSeen = {} } = await chrome.storage.local.get("nbSeen");
-    const nbs = list.filter((l) => l.type === "Notebook").map((l) => l.key);
-    const firstLook = !nbSeen[c.id];
-    const freshNb = new Set(firstLook ? [] : nbs.filter((k) => !nbSeen[c.id].includes(k)));
-    if (nbs.length) { nbSeen[c.id] = [...new Set([...(nbSeen[c.id] || []), ...nbs])].slice(-2000); await chrome.storage.local.set({ nbSeen }); }
-    for (const l of list) {
-      if (!l.is_lecture || !["File", "Page", "Notebook"].includes(l.type) || checklists[l.key] || aiQueueSkip.includes(l.key) || queued.has(`checklist:${l.key}`)) continue;
-      if (l.type === "Notebook") { if (!freshNb.has(l.key)) continue; }
-      else if (!l.date || l.date < auto.since) continue;
-      add.push({ kind: "checklist", courseId: c.id, course: c.code || c.name, lecture: l, id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: Date.now() });
-    }
-  }
-  if (add.length) await chrome.storage.local.set({ aiQueue: [...aiQueue, ...add].slice(0, 60) });
-}
-
 // ---------- updates ----------
 // Chrome updates store extensions by itself every few hours. CampusPilot also asks for a check now and then, and
 // applies a downloaded update right away unless something is in progress (a focus round, a request waiting for
 // your AI, a zip being built); then it waits until that's done.
 async function busyNow() {
-  const { focus, aiPending, aiQueueRun } = await chrome.storage.local.get(["focus", "aiPending", "aiQueueRun"]);
+  const { focus, aiPending } = await chrome.storage.local.get(["focus", "aiPending"]);
   const { progress: prog } = await chrome.storage.session.get("progress");
-  return (focus && focus.phase && focus.phase !== "idle") || (aiPending && Date.now() - (aiPending.at || 0) < 2 * 3600e3) || !!aiQueueRun || !!prog;
+  return (focus && focus.phase && focus.phase !== "idle") || (aiPending && Date.now() - (aiPending.at || 0) < 2 * 3600e3) || !!prog;
 }
 async function applyUpdateWhenIdle() {
   const { updateReady } = await chrome.storage.local.get("updateReady");
@@ -2117,6 +2449,27 @@ async function checkForUpdate() {
   catch (e) { return { status: "error", error: e.message }; }
 }
 chrome.alarms.create("update-check", { periodInMinutes: 180 });
+// Curating (lib/curator.js): keeps going in the background; this alarm picks it back up if Chrome stopped the worker.
+chrome.alarms.create("curate", { periodInMinutes: 3 });
+curator.initCurator({
+  settings: () => settings(),
+  lectures: (courseId) => actions.LECTURES({ courseId }),
+  ensureDoc: async (courseId, l) => ensureLecture(await client(), courseId, l),
+  saveFile: (file) => actions.FILE_SAVE({ file }),
+  exams: () => actions.ALL_EXAMS({ past: true }),
+  snippets: (courseId, lectures) => actions.LECTURE_SNIPPETS({ courseId, lectures }),
+  materials: (req) => actions.ASSIGNMENT_MATERIALS(req),
+  homework: (courseId, assignments) => actions.JUPYTER_HOMEWORK({ courseId, assignments }),
+});
+setTimeout(() => curator.refresh().catch(() => {}), 4000);
+// A key set up (or back after being fixed): start right away.
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area !== "local") return;
+  if (ch.aiKey && ch.aiKey.newValue?.key && ch.aiKey.newValue.key !== ch.aiKey.oldValue?.key) curator.refresh({ force: true }).catch(() => {});
+  // the student moved something into or out of Lectures: the list follows their choice
+  const moved = (k) => JSON.stringify(ch.settings?.newValue?.[k] || {}) !== JSON.stringify(ch.settings?.oldValue?.[k] || {});
+  if (ch.settings && (moved("lectureKindOverride") || moved("lectureTierOverride") || moved("moduleKindOverride") || moved("hiddenCourses"))) curator.refresh({ force: true }).catch(() => {});
+});
 chrome.runtime.onStartup.addListener(async () => {
   setTimeout(() => checkForUpdate(), 60e3);
   const s = await settings();
@@ -2127,6 +2480,14 @@ chrome.runtime.onInstalled.addListener(async (d) => {
   if (d.reason !== "update") return;
   const now = chrome.runtime.getManifest().version;
   if (d.previousVersion && d.previousVersion !== now) await chrome.storage.local.set({ justUpdated: { from: d.previousVersion, to: now, at: Date.now() } });
+  // 7.0: the chat-website way is gone; practice runs on the student's own key only. Leftovers of the old way go.
+  {
+    const { settings: st = {} } = await chrome.storage.local.get("settings");
+    if (st.aiProvider && st.aiProvider !== "gemini-key") st.aiProvider = (await aiKey())?.key ? "gemini-key" : "";
+    for (const k of ["aiName", "aiUrl", "aiClipboard", "aiAutofill", "localAi", "autoSets", "autoChecklist"]) delete st[k];
+    await chrome.storage.local.set({ settings: st });
+    await chrome.storage.local.remove(["aiQueue", "aiQueueRun", "aiQueueChecked", "autoPausedOn", "planChat"]); // aiQueueSkip stays: lectures the student took off the list aren't curated
+  }
   await chrome.storage.local.remove("updateReady");
 });
 
@@ -2140,6 +2501,7 @@ chrome.alarms.onAlarm.addListener(async (a) => {
     return;
   }
   if (a.name === "update-check") { checkForUpdate(); return; }
+  if (a.name === "curate") { curator.refresh().catch(() => {}); return; }
   if (a.name === "update-apply") { applyUpdateWhenIdle(); return; }
   if (a.name === "focus-end") {
     const r = await focusTimer.finishPhase(null, restoreBadge);
@@ -2168,7 +2530,7 @@ chrome.alarms.onAlarm.addListener(async (a) => {
     const stale = (snapshot?.courses || []).find((c) => !(s.hiddenCourses || []).includes(c.id) && Date.now() - (exams[c.id]?.at || 0) > 3 * 864e5);
     if (stale) await actions.EXAMS({ courseId: stale.id, refresh: true }).catch(() => {});
   }
-  await newLecturesToList(s).catch(() => {});
+  curator.forgetLectures(); curator.refresh({ force: true }).catch(() => {});
   if (s.gcalWeekSync) { const { gcalWeekAt = 0 } = await chrome.storage.local.get("gcalWeekAt"); if (Date.now() - gcalWeekAt > 12 * 3600e3) gcalWeekSoon(); }
   if (s.libraryCourses.length) {
     const { libraryMeta = {} } = await chrome.storage.local.get("libraryMeta");

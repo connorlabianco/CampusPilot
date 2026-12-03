@@ -8,10 +8,13 @@
   if (q.get("compact")) document.documentElement.classList.add("compact");
 
   const GL = window.GradeLedger;
+  // the same letter scale as the calculator
+  const toLetter = (p) => { for (const [l, min] of [["A+", 97], ["A", 93], ["A-", 90], ["B+", 87], ["B", 83], ["B-", 80], ["C+", 77], ["C", 73], ["C-", 70], ["D+", 67], ["D", 63], ["D-", 60]]) if (p >= min) return l; return "F"; };
   const $ = (id) => document.getElementById(id);
 
   // ---------- CampusPilot layout (the ledger's own logic is untouched; its parts are rearranged) ----------
-  // Your grade first (current, what you need, worst/best, if I score), then the rows, then saved results and the final-exam helper.
+  // Your grade first (Canvas's grade and the What-if grade from the table, then worst case, best case and "if I
+  // score"), then the table (with what the target needs, next to the target), then saved results.
   // How it's worked out (formulas, tips) only shows with the panel's "?" on.
   function arrange() {
     const calc = $("gl-calc-h")?.closest("section"); if (!calc) return;
@@ -20,21 +23,37 @@
     const [cur, need, work] = res ? [...res.children] : [];
     const sum = document.createElement("section"); sum.className = "sheet sp-sum"; sum.setAttribute("aria-label", "Your grade");
     const top = document.createElement("div"); top.className = "sp-top";
-    if (cur) { cur.querySelector(".label").textContent = "Current grade"; top.append(cur); }
-    if (need) { need.classList.add("sp-need"); top.append(need); }
-    sum.append(top);
-    // Canvas's own number, and where the weights came from (the "why they differ" only with "?" on).
+    // Current grade: exactly what Canvas shows (nothing typed below changes it).
     const canvas = q.get("cur"), src = q.get("src") || "";
+    const cg = document.createElement("div"); cg.className = "res main sp-canvas-grade";
+    const cl = document.createElement("div"); cl.className = "label"; cl.textContent = "Current grade";
+    const cb = document.createElement("div"); cb.className = "big";
+    if (canvas != null && canvas !== "") {
+      const v = Number(canvas);
+      cb.append(`${(Math.round(v * 100) / 100).toFixed(2)}%`, Object.assign(document.createElement("span"), { className: "grade-chip", textContent: toLetter(v) }));
+    } else cb.textContent = "—";
+    const cn = document.createElement("div"); cn.className = "note"; cn.textContent = canvas != null && canvas !== "" ? "From Canvas" : "Canvas doesn't show one yet";
+    cg.append(cl, cb, cn);
+    top.append(cg);
+    // What if: worked out from the table below, so it moves with every score or weight you change.
+    if (cur) {
+      cur.classList.remove("main"); cur.classList.add("main", "sp-whatif");
+      cur.querySelector(".label").textContent = "What if";
+      const wn = document.createElement("div"); wn.className = "note"; wn.textContent = "With your changes below";
+      cur.append(wn); top.append(cur);
+    }
+    sum.append(top);
     const from = { "canvas-weights": "Weights from Canvas.", syllabus: "Weights read from your syllabus, since Canvas doesn't list them.", points: "No weights found, so every point counts the same." }[src] || "";
     const cv = document.createElement("div"); cv.className = "sp-canvas";
     const reload = Object.assign(document.createElement("button"), { type: "button", className: "sp-link", textContent: "Reload from Canvas" });
     reload.onclick = () => parent.postMessage({ type: "gl-reload-request", courseId: q.get("course") }, "*");
     const line = document.createElement("span");
-    line.textContent = canvas != null && canvas !== "" ? `Canvas says ${Math.round(Number(canvas) * 100) / 100}%` : "Canvas doesn't show a grade yet";
-    cv.append(line, " · ", reload);
+    line.textContent = "Start over from Canvas:";
+    cv.append(line, " ", reload);
     const why = document.createElement("div"); why.className = "note sp-help";
-    why.textContent = [from, q.get("srcnote") || "", canvas ? "Canvas's number can differ: it may weight things differently or leave out work that isn't graded yet." : "", q.get("edited") ? "Includes your edits and what-ifs." : ""].filter(Boolean).join(" ");
+    why.textContent = [q.get("srcnote") ? "" : from, q.get("srcnote") || "", q.get("edited") ? "What if includes your edits." : ""].filter(Boolean).join(" ");
     sum.append(cv, why);
+    // Worst case, best case and "if I score" (the bar and its legend aren't shown in the panel).
     if (remain) { remain.classList.add("sp-remain"); sum.append(remain); }
     if (range) {
       range.classList.add("sp-range"); sum.append(range);
@@ -61,6 +80,19 @@
       const add = $("gl-add-row"), reset = $("gl-reset");
       const dl = decRow.querySelector("label"); dl.childNodes[0].textContent = "Decimals ";
       tools.append(add, tl, dl, reset);
+      // What the target needs, right next to it: "needs 94.2% on what's left" (or out of reach / already there).
+      if (need) {
+        const inl = document.createElement("span"); inl.className = "sp-need-inline"; inl.setAttribute("aria-live", "polite");
+        tl.after(inl);
+        const show = () => {
+          const big = $("gl-r-need")?.textContent.trim() || "—", note = $("gl-r-need-note")?.textContent || "";
+          inl.className = "sp-need-inline" + (/out of reach/.test(note) ? " warn" : "");
+          inl.textContent = big === "—" ? "" : /locked in/.test(note) ? "already there" : `needs ${big} on what's left${/out of reach/.test(note) ? " · out of reach" : ""}`;
+        };
+        new MutationObserver(show).observe(need, { subtree: true, childList: true, characterData: true });
+        show();
+        need.hidden = true; sum.append(need);
+      }
       add.textContent = "+ Row";
       const help = document.createElement("div"); help.className = "sp-help note";
       help.append($("gl-mode-note"), document.createTextNode(" "), tgtRow.querySelector(".note") || "");
