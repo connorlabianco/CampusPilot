@@ -20,7 +20,8 @@ async function main() {
   const unit = rec.unit === "cell" ? "cell" : "slide";
   const rule = (settings.masteryLevel || {})[rec.courseId] || "solid";
   const docKey = rec.lecture?.docKey || (/:(F|P|V|J):/.test(key) ? key : "");
-  const sections = rec.cl.sections || [], terms = rec.cl.terms || [];
+  // rules the answer check found wrong aren't shown
+  const sections = (rec.cl.sections || []).map((sec) => ({ ...sec, items: sec.items.map((it) => ({ ...it, rules: (it.rules || []).filter((r) => !r.bad) })) })), terms = rec.cl.terms || [];
   const nItems = sections.reduce((a, s) => a + s.items.length, 0), nRules = sections.reduce((a, s) => a + s.items.reduce((b, it) => b + (it.rules?.length || 0), 0), 0);
   document.title = `${rec.lecture?.title || "Lecture"}: review sheet`;
   $("#title").textContent = rec.lecture?.title || "Lecture";

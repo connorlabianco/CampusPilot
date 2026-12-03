@@ -127,8 +127,11 @@ views.settings = async (root) => {
     ...(await alertsSection()),
     h("div", { class: "subhead" }, "Your data"),
     savedFilesRow(),
+    ...(chrome.runtime.getManifest().key ? [] : [toggle("Keep an activity log", "A short record of what CampusPilot did (which lectures it read and curated, errors, buttons you tapped), kept on this computer. It's only sent if you include it in a problem report. Never lecture contents, grades, passwords or keys.",
+      state.settings.activityLog !== false, async (v) => { await saveSettings({ activityLog: v }); if (!v) await send("DEV_LOG_CLEAR").catch(() => {}); })]),
     ...dataSection(),
     await keySection(),
+    ...devLogRows(),
     h("div", { class: "subhead" }, "Video speed"),
     toggle("Video speed control", "Speed up lecture videos you can't skip, up to 16x, on any site", state.settings.videoSpeedOn === true, async (on, e) => {
       if (on && !(await chrome.permissions.request({ origins: ["https://*/*", "http://*/*"] }).catch(() => false))) { e.target.checked = false; toast("Chrome needs to let CampusPilot add the speed control on video sites.", { log: false }); return; }
@@ -285,7 +288,16 @@ async function accountGroup() {
   if (!signedIn) {
     const signIn = (e) => {
       const b = e.currentTarget; b.disabled = true; b.textContent = "Signing in…";
-      signInAll({ hasKey: !!rec?.key }).then(() => { toast("Signed in. Sync is on.", { ms: 5000 }); rerender(); })
+      signInAll({ hasKey: !!rec?.key }).then(async () => {
+        rerender();
+        // a new computer: everything the synced settings use needs Chrome's OK here too, asked for in one go
+        const { accessCard } = await import("../access.js");
+        const card = await accessCard({ onDone: () => { document.querySelector("#sheet")?.close(); rerender(); } });
+        if (!card) return toast("Signed in. Sync is on.", { ms: 5000 });
+        const dlg = document.querySelector("#sheet");
+        dlg.replaceChildren(h("div", { class: "sheet-in" }, h("div", { class: "sheet-head" }, h("div", { class: "grow" }, h("b", {}, "Signed in. Sync is on."))), card));
+        if (!dlg.open) dlg.showModal();
+      })
         .catch((err) => { toast(err.message, { error: true }); b.disabled = false; b.textContent = "Sign in to sync"; });
     };
     body.push(syncReady()
@@ -396,14 +408,24 @@ function videoSection() {
 function gradescopeSection() {
   const GS_ORIGINS = ["https://www.gradescope.com/*"];
   const box = h("div", { style: "margin-top:10px" });
-  chrome.permissions.contains({ origins: GS_ORIGINS }).then((ok) => {
+  chrome.permissions.contains({ origins: GS_ORIGINS }).then(async (ok) => {
     if (!ok) {
       box.append(h("p", { class: "muted desc", style: "margin-top:0" }, "Download your submitted work with graded copies. CampusPilot only reads, using your own Gradescope login."),
         h("button", { class: "btn small block", onclick: async () => { if (await chrome.permissions.request({ origins: GS_ORIGINS }).catch(() => false)) { state.gsCache = {}; rerender(); } } }, "Connect Gradescope"));
       return;
     }
     const all = state.gsAll;
-    box.append(h("div", { class: "row" }, h("div", { class: "grow" }, "Connected", h("div", { class: "meta desc" }, "Each course's Files page has its Gradescope work.")),
+    const { gsLastCheck } = await chrome.storage.local.get("gsLastCheck").catch(() => ({}));
+    const syncedAt = gsLastCheck?.state === "ok" ? new Date(gsLastCheck.at).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }) : null;
+    box.append(h("div", { class: "row" }, h("div", { class: "grow" }, "Connected", h("div", { class: "meta desc" }, `${syncedAt ? `Last synced ${syncedAt}. ` : "Not synced yet. "}Gradescope is only read when you press Sync (it opens in a background tab for a moment).`)),
+      act("Sync Gradescope", async () => {
+        const snap = await send("GS_RECHECK", { force: true });
+        if (snap?.courses) state.snapshot = snap;
+        state.gsCache = {};
+        const r = snap?.gsLastCheck;
+        toast(r?.state === "login" ? "Log in to Gradescope once (it opens in a tab), then sync again." : r?.state === "ok" ? "Gradescope synced." : `Gradescope didn't answer${r?.error ? `: ${r.error}` : "."}`, { ms: 5000 });
+        rerender();
+      }, { cls: "btn small", ico: "refresh", busyLabel: "Syncing…" }),
       h("button", { class: "btn small secondary", onclick: async () => {
         await chrome.permissions.remove({ origins: GS_ORIGINS });
         const ids = (visibleSnapshot()?.courses || []).map((c) => c.id);
@@ -641,4 +663,22 @@ function savedFilesRow() {
   };
   draw();
   return box;
+}
+
+// Developer log (developer build only): everything curating, Google requests and lecture loading did, to send back.
+function devLogRows() {
+  if (!chrome.runtime.getManifest().key) return [];
+  const name = () => `campuspilot-log-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.txt`;
+  return [
+    h("div", { class: "subhead" }, "Developer log"),
+    h("p", { class: "hint" }, "A detailed record of what CampusPilot did: every curating step, each Google request (model, time, tokens, why it stopped), every question thrown away and why, with Google's full reply for rounds that lost most of theirs, Canvas and Drive reads, syncs, and every button you tapped. No keys, tokens, passwords or lecture text. Press Clear, do the thing that goes wrong, then Download log and send it to the developer."),
+    h("div", { class: "actions" },
+      act("Download log", async () => { const text = await send("DEV_LOG"); await downloadText(name(), text, "text/plain"); }, { cls: "btn small", busyLabel: "Preparing…" }),
+      act("Copy log", async () => { await navigator.clipboard.writeText(await send("DEV_LOG")); toast("Log copied."); }, { cls: "btn small soft" }),
+      act("Clear", async () => { await send("DEV_LOG_CLEAR"); toast("Log cleared. Do the thing that goes wrong, then download it."); }, { cls: "btn small soft" })),
+    toggle("Test mode", "Curating answers with made-up practice instead of asking Google, so loading, progress, closing Chrome and resuming can be tried without spending any usage. Use Start over on lectures curated this way afterwards.", state.settings.devTestMode === true, async (v) => {
+      await saveSettings({ devTestMode: v });
+      toast(v ? "Test mode on. Curating won't use Google." : "Test mode off. Curating uses Google again.");
+    }),
+  ];
 }

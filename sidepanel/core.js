@@ -1,5 +1,6 @@
 // Shared helpers and state for the side panel.
 import { download } from "../lib/dl.js";
+import { log as devlog } from "../lib/devlog.js";
 import { FONTS, normalizeLook } from "../lib/look.js";
 import { icon } from "../lib/icons.js";
 import { providerOf } from "../lib/ai.js";
@@ -21,9 +22,22 @@ export function h(tag, attrs = {}, ...kids) {
   return n;
 }
 
+// After CampusPilot is updated or reloaded, a panel that stayed open can't talk to it any more (and anything it opens,
+// like the What-If calculator, fails to load): it reloads itself, once.
+export function reloadIfStale(e) {
+  if (!chrome.runtime?.id || /context invalidated/i.test(String(e?.message || e))) {
+    if (sessionStorage.getItem("cpReloaded") !== String(Math.floor(Date.now() / 60e3))) { sessionStorage.setItem("cpReloaded", String(Math.floor(Date.now() / 60e3))); location.reload(); }
+    return true;
+  }
+  return false;
+}
 export function send(type, payload) {
-  return chrome.runtime.sendMessage({ type, payload }).then((r) => {
-    if (!r?.ok) throw new Error(r?.error || "Something went wrong");
+  if (!chrome.runtime?.id) { reloadIfStale(); return Promise.reject(new Error("CampusPilot was just updated. Reopening…")); }
+  const t0 = Date.now();
+  return chrome.runtime.sendMessage({ type, payload }).catch((e) => { devlog("panel", `message ${type} couldn't reach the background`, { error: String(e?.message || e) }); reloadIfStale(e); throw e; }).then((r) => {
+    const ms = Date.now() - t0;
+    if (!r?.ok) { devlog("panel", `message ${type} failed`, { error: r?.error || null, ms }); throw new Error(r?.error || "Something went wrong"); }
+    if (ms > 4000 && !/^DEV_LOG/.test(type)) devlog("panel", `message ${type} was slow`, { ms });
     return r.data;
   });
 }
@@ -121,7 +135,7 @@ export const views = {};
 export const TABS = ["today", "courses", "practice", "settings"];
 
 // The last few places the student went (for a problem report: what they were doing before they opened it).
-export function trail(what) { (state.trail ||= []).push({ at: Date.now(), what: String(what).slice(0, 60) }); if (state.trail.length > 12) state.trail.shift(); }
+export function trail(what) { devlog("panel", String(what).slice(0, 120)); (state.trail ||= []).push({ at: Date.now(), what: String(what).slice(0, 60) }); if (state.trail.length > 12) state.trail.shift(); }
 export function go(tab, extra = {}) {
   Object.assign(state, extra);
   if (state.tab !== tab) trail(`tab: ${tab}${extra.course ? " (a course)" : ""}`);
@@ -287,9 +301,14 @@ export function courseColor(id) {
   return (own && own !== "none" ? own : null) || state.snapshot?.colors?.[id] || "#8a8a8a";
 }
 
+// One request per course at a time: Home's plan, exam cards and the Lectures tab often ask at once.
+const lectureAsk = new Map();
 export async function lecturesFor(courseId, { fresh = false } = {}) {
   if (!fresh && state.lectureCache[courseId]) return state.lectureCache[courseId];
-  return (state.lectureCache[courseId] = await send("LECTURES", { courseId }));
+  if (!fresh && lectureAsk.has(courseId)) return lectureAsk.get(courseId);
+  const ask = send("LECTURES", { courseId, fresh }).then((list) => (state.lectureCache[courseId] = list)).finally(() => lectureAsk.delete(courseId));
+  lectureAsk.set(courseId, ask);
+  return ask;
 }
 
 // Canvas often serves file contents from a separate storage host; reading (not just downloading) needs access to it.
@@ -332,4 +351,44 @@ export const BIG_DOWNLOAD = 200e6;
 export function confirmSize(bytes, what = "This download", extra = "") {
   if (!(bytes > BIG_DOWNLOAD)) return true;
   return confirm(`${what} is about ${fmtBytes(bytes)}.${extra ? " " + extra : ""} Download it?`);
+}
+
+/**
+ * A progress bar that moves smoothly: it glides toward each real reading, and between readings keeps creeping
+ * forward a little (slowing as it goes), so it never looks frozen. It never gets more than a short way ahead of the
+ * real progress, so it can lag behind but doesn't run off ahead. fill: the bar's inner element (its width is set).
+ * Returns { set(p) with p from 0 to 1, finish() to run it to the end, stop() }.
+ */
+export function smoothBar(fill, { start = 0.02, lead = 0.14, remember = null } = {}) {
+  // remember: a name for this bar (a lecture's key). Reopening it picks up where it was last shown, instead of
+  // starting from the beginning and gliding back up (the bar never moves backwards).
+  // (kept in localStorage, so closing and reopening the panel doesn't start it over either)
+  const saved = remember ? (() => { try { return Number(localStorage.getItem(`cpBar:${remember}`)) || 0; } catch { return 0; } })() : 0;
+  let shown = Math.max(start, saved), target = start, done = false, raf = 0, last = performance.now();
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  fill.style.transition = "none";
+  const keep = () => { if (remember) try { if (done) localStorage.removeItem(`cpBar:${remember}`); else localStorage.setItem(`cpBar:${remember}`, shown.toFixed(4)); } catch { /* private */ } };
+  const draw = () => { fill.style.width = `${(shown * 100).toFixed(2)}%`; fill.parentElement?.setAttribute("aria-valuenow", String(Math.round(shown * 100))); };
+  let kept = 0;
+  const tick = (now) => {
+    const dt = Math.min(0.1, (now - last) / 1000); last = now;
+    if (!fill.isConnected) { keep(); raf = 0; return; }
+    if (done) shown += (1 - shown) * Math.min(1, dt * 6);
+    else if (shown < target) shown += Math.max(0.02 * dt, (target - shown) * Math.min(1, dt * 2.2)); // glide to the real reading
+    else shown += Math.max(0, Math.min(0.97, target + lead) - shown) * dt * 0.045;                    // creep, slowing down (never back)
+    if (reduce) shown = done ? 1 : Math.max(shown, target);
+    draw();
+    if (now - kept > 500) { kept = now; keep(); }
+    raf = done && shown > 0.999 ? 0 : requestAnimationFrame(tick);
+  };
+  draw();
+  raf = requestAnimationFrame(tick);
+  return {
+    set(p) { if (p != null && p > target) target = Math.min(0.99, p); if (!raf && fill.isConnected) { last = performance.now(); raf = requestAnimationFrame(tick); } },
+    // first sight of a bar already part-way: show it there at once rather than climbing up to it
+    jump(p) { if (p != null) { shown = Math.max(shown, Math.min(0.99, p)); target = Math.max(target, Math.min(0.99, p)); draw(); } },
+    resumed: saved > 0,
+    finish() { done = true; keep(); if (!raf) raf = requestAnimationFrame(tick); },
+    stop() { keep(); cancelAnimationFrame(raf); raf = 0; },
+  };
 }

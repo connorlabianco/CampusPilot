@@ -169,8 +169,12 @@ async function buildToday(root) {
   const examDay = await px.examDayCard(allExams).catch(() => null);
   if (examDay) root.append(examDay);
 
+  // a computer that still needs Chrome's OK for things the synced settings use: one card, one prompt
+  const access = await import("../access.js").then((m) => m.accessCard({ onDone: () => rerender() })).catch(() => null);
+  if (access) root.append(access);
+
   // Gradescope, only when it needs the student
-  const gs = await gradescopeCard(work.slice(0, 7));
+  const gs = access ? null : await gradescopeCard(work.slice(0, 7));
   if (gs) root.append(gs);
 
   // 2. Study now, with today's plan inside it
@@ -202,8 +206,8 @@ async function studyNowCard() {
     h("button", { class: "study-now-btn", disabled: !any, onclick: () => import("./practice.js").then((m) => m.studyNow()) },
       h("span", { class: "ico-wrap", "aria-hidden": "true" }, icon("play", 20)),
       h("span", { class: "grow" }, h("b", {}, "Study now"),
-        h("small", {}, !any ? "Your practice is being curated. It shows up here as it's ready." : due.length ? `About 10 minutes · ${plural(Math.min(15, due.length), "review")} first` : "About 10 minutes · your next round")),
-      progress ? h("span", { class: "pill soft-pill" }, progress) : null),
+        h("small", {}, !any ? "Your practice is being curated. It shows up here as it's ready." : due.length ? `About 10 minutes · ${plural(Math.min(15, due.length), "review")} first` : "About 10 minutes · your next round"),
+        progress ? h("span", { class: "pill soft-pill" }, progress) : null)),
     plan);
 }
 
@@ -230,13 +234,23 @@ async function nextUpCard(work) {
       doneButton(a)));
   });
   if (work.length > 7) next.append(h("div", { class: "muted" }, `+${work.length - 7} more`));
-  // Work Canvas can't see turned in (Gradescope): ask Gradescope when Home opens (at most every few minutes).
+  // Work turned in on Gradescope (Canvas can't see it): synced when the student asks, since reading Gradescope opens
+  // a tab in the background for a moment.
   const gsOn = upcoming.some((a) => connOn(state.settings, "gradescope", a.course_id));
-  if (gsOn && Date.now() - gsAskedAt > 3 * 60e3) {
-    gsAskedAt = Date.now();
-    send("GS_RECHECK", { force: true }).then((snap) => {
-      if (snap?.courses && JSON.stringify(snap.courses) !== JSON.stringify(state.snapshot?.courses)) { state.snapshot = snap; rerender(); }
-    }).catch(() => {});
+  if (gsOn && await chrome.permissions.contains({ origins: ["https://www.gradescope.com/*"] }).catch(() => false)) {
+    const { gsLastCheck } = await chrome.storage.local.get("gsLastCheck").catch(() => ({}));
+    const at = gsLastCheck?.state === "ok" ? gsLastCheck.at : 0;
+    const m = at ? Math.round((Date.now() - at) / 60e3) : null;
+    next.append(h("div", { class: "gs-sync" },
+      h("span", { class: "muted grow" }, m == null ? "Gradescope not synced yet" : `Gradescope synced ${m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`}`),
+      act("Sync Gradescope", async () => {
+        const snap = await send("GS_RECHECK", { force: true });
+        if (snap?.courses) state.snapshot = snap;
+        const r = snap?.gsLastCheck;
+        const done = (r?.courses || []).reduce((a, c) => a + (c.turnedIn || 0), 0);
+        toast(r?.state === "login" ? "Log in to Gradescope once (it opens in a tab), then sync again." : r?.state === "ok" ? `Gradescope synced: ${plural(done, "turned-in item")} found.` : `Gradescope didn't answer${r?.error ? `: ${r.error}` : "."}`, { ms: 6000, error: r?.state !== "ok" && r?.state !== "login" });
+        rerender();
+      }, { cls: "btn tiny soft", ico: "refresh", busyLabel: "Syncing…" })));
   }
   return next;
 }

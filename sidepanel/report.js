@@ -3,6 +3,7 @@
 import { h, $, state, toast, visibleSnapshot, ai, send } from "./core.js";
 import { icon } from "../lib/icons.js";
 import { recentErrors, scrub } from "../lib/errlog.js";
+import { reportLog } from "../lib/devlog.js";
 
 export const API = "https://campuspilot.clabianco.fyi/api";
 const KINDS = [["bug", "Something isn't working"], ["idea", "An idea or request"], ["other", "Something else"]];
@@ -104,7 +105,7 @@ async function shrink(file) {
 /** The "Report a problem" sheet. where: preset place ("panel" when opened from an error message). */
 export function openReport({ kind = "bug", text = "", where = "" } = {}) {
   const dlg = $("#sheet");
-  let picture = null, tech = true, canvas = null, offTest = null;
+  let picture = null, tech = true, withLog = true, canvas = null, offTest = null;
   const what = h("textarea", { rows: 5, placeholder: "What happened, and what did you expect? The more specific, the faster it gets fixed.", "aria-label": "What happened" });
   what.value = text;
   const kindSel = h("select", { "aria-label": "What it's about", onchange: () => drawWhere() }, KINDS.map(([v, l]) => h("option", { value: v, selected: v === kind }, l)));
@@ -162,7 +163,17 @@ export function openReport({ kind = "bug", text = "", where = "" } = {}) {
   }
 
   const body = () => ({ kind: kindSel.value, where: whereSel.value || null, text: what.value.trim().slice(0, 5000), email: email.value.trim().slice(0, 200) || null });
-  const details = async () => (tech ? snapshot({ where: whereSel.value || "other", canvas, offTest }) : null);
+  // The report server keeps up to 80,000 characters of details: the activity log fills what the rest leaves free.
+  const details = async () => {
+    if (!tech) return null;
+    const d = await snapshot({ where: whereSel.value || "other", canvas, offTest });
+    if (!withLog) return d;
+    const room = 76000 - JSON.stringify(d).length;
+    if (room < 2000) return d;
+    let log = await reportLog(room);
+    while (log.length && JSON.stringify({ ...d, activityLog: log }).length > 78000) log = log.slice(Math.ceil(log.length / 10));
+    return { ...d, activityLog: log };
+  };
   sendBtn.onclick = async () => {
     const b = body();
     if (b.text.length < 8) { toast("Say a little about what happened first.", { error: true, log: false }); what.focus(); return; }
@@ -184,6 +195,8 @@ export function openReport({ kind = "bug", text = "", where = "" } = {}) {
     h("div", { class: "row", style: "gap:8px;margin-top:8px" }, h("button", { class: "btn small soft", onclick: () => fileIn.click() }, "Attach a screenshot"), shotName, fileIn),
     h("label", { class: "rp-tech" }, techBox, h("span", {}, h("b", {}, "Include technical details"), h("small", { class: "muted" },
       "Recommended: it helps us find and fix the problem much faster. The CampusPilot version, your browser, the settings that matter where it happened, recent error messages and the last few screens you used. For a Canvas page: which parts of the page were showing. For the panel: the text of the screen, with course names replaced by letters and every number hidden. Never your Canvas files or grades, passwords, keys or what you've written."))),
+    h("label", { class: "rp-tech" }, h("input", { type: "checkbox", checked: true, onchange: (e) => { withLog = e.target.checked; } }), h("span", {}, h("b", {}, "Include the activity log"),
+      h("small", { class: "muted" }, "What CampusPilot did in the last while (with the technical details on): which lectures it read and curated, how Google answered, errors, and the buttons you tapped. It names lecture files but never their contents, your grades, passwords or keys. It's kept on this computer and only sent with a report."))),
     h("details", { class: "rp-see", ontoggle: async (e) => { if (e.target.open) preview.textContent = JSON.stringify({ ...body(), details: await details(), picture: picture ? "(your screenshot)" : null }, null, 2); } },
       h("summary", {}, "See exactly what's sent"), preview),
     email,

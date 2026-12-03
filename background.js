@@ -1,6 +1,39 @@
+import { log as devlog, logText, clearLog } from "./lib/devlog.js";
+// Once (7.0): saved questions from earlier versions that today's checks would reject are removed, and math whose
+// backslashes were doubled is repaired. No AI involved. Removals sync to other computers like any deletion.
+async function cleanSavedQuestions() {
+  const { questionsCleaned } = await chrome.storage.local.get("questionsCleaned");
+  if (questionsCleaned >= 1) return;
+  const all = (await allQuestions().catch(() => null));
+  if (!all) return;
+  const remove = [], fix = [], why = {};
+  const same = (t) => String(t || "").toLowerCase().replace(/\{\w+\}/g, "#").replace(/[^a-z0-9#.]+/g, "");
+  const seen = new Set();
+  // most-practiced first, so of two copies the one with the student's history stays
+  for (const q of [...all].sort((a, b) => (b.seen || 0) - (a.seen || 0) || (a.createdAt || 0) - (b.createdAt || 0))) {
+    if (q.v !== 2 || q.source !== "ai") continue;
+    const bad = storedProblem(q) || (q.lectureKey && seen.has(`${q.lectureKey}|${same(q.prompt)}`) ? "repeats a question" : null);
+    if (bad) { remove.push(q.id); why[bad] = (why[bad] || 0) + 1; continue; }
+    if (q.lectureKey) seen.add(`${q.lectureKey}|${same(q.prompt)}`);
+    const was = { prompt: q.prompt, data: q.data, explanation: q.explanation, hint: q.hint };
+    const now = undoubleTex(was);
+    if (JSON.stringify(now) !== JSON.stringify(was)) fix.push({ ...q, ...now });
+  }
+  if (remove.length) await deleteQuestions(remove);
+  if (fix.length) await putQuestions(fix);
+  await chrome.storage.local.set({ questionsCleaned: 1 });
+  devlog("cleanup", `saved questions checked: ${all.length}, removed ${remove.length}, repaired ${fix.length}`, why);
+}
+setTimeout(() => cleanSavedQuestions().catch((e) => devlog("cleanup", "failed", e)), 3000);
+
+// anything that goes wrong unexpectedly ends up in the developer log
+self.addEventListener("unhandledrejection", (e) => devlog("error", "unhandled", { error: String(e.reason?.message || e.reason), stack: String(e.reason?.stack || "").split("\n").slice(0, 4).join(" | ") }));
+self.addEventListener("error", (e) => devlog("error", "uncaught", { error: e.message, at: `${e.filename}:${e.lineno}` }));
+devlog("background", "started", { version: chrome.runtime.getManifest().version });
 import { CanvasClient, stripHtml, hash } from "./lib/canvas.js";
 import * as lib from "./lib/library.js";
-import { allQuestions } from "./lib/quiz.js";
+import { allQuestions, deleteQuestions, putQuestions } from "./lib/quiz.js";
+import { storedProblem, undoubleTex } from "./lib/qtypes.js";
 // Loaded up front: a service worker can't import() on demand.
 import * as filecache from "./lib/filecache.js";
 import { generate as aiGenerate, getKey as aiKey, fileParts as aiFiles } from "./lib/gemini.js";
@@ -549,9 +582,16 @@ async function ensureOffscreen() {
 async function readFileRemote(file) {
   await ensureOffscreen();
   const extract = () => chrome.runtime.sendMessage({ target: "offscreen", type: "EXTRACT", payload: { url: file.url, name: file.name, mime: file.type, id: file.id } });
+  // Not on this computer yet: the copy in the student's Google Drive app folder comes first (a new computer reads its
+  // lectures from there without Canvas's file storage); Canvas only for files Drive doesn't have.
+  let fromDrive = false;
+  if (!(await filecache.hasFile(file).catch(() => false))) fromDrive = !!(await gsync.restoreFile(file).catch(() => null));
+  const t0 = Date.now();
   let r = await extract();
+  devlog("files", `read ${file.name}`, { from: fromDrive ? "Drive copy" : "this computer or Canvas", ok: !!r?.ok, error: r?.ok ? null : r?.error || null, ms: Date.now() - t0, kb: Math.round((file.size || 0) / 1024),
+    pages: r?.data?.pageCount ?? null, chars: r?.ok ? String(r.data?.text || "").length : null, scanned: r?.data?.scanned ?? null, visual: r?.data?.visual ?? null });
   // Canvas wouldn't hand it over: get it back from Google Drive (sync), then read the saved copy.
-  if (!r?.ok && await gsync.restoreFile(file).catch(() => null)) r = await extract();
+  if (!r?.ok && !fromDrive && await gsync.restoreFile(file).catch(() => null)) r = await extract();
   if (!r?.ok) throw new Error(r?.error || "couldn't read the file");
   driveBackupSoon();
   return r.data;
@@ -776,8 +816,27 @@ async function ensureLecture(c, courseId, l) {
     return { ...doc, images };
   }
 
-  const f = await c.file(l.file_id);
-  if (!f || f.locked_for_user) throw new Error(`"${l.title}" is locked`);
+  let f = null, err = null;
+  try { f = await c.file(l.file_id); } catch (e) { err = e; }
+  if (!f || f.locked_for_user) {
+    // Canvas won't hand it over right now (the instructor locked it, or Canvas isn't signed in): the copy already read
+    // on this computer, or the one in the Google Drive app folder, still works. Practice already made from it stays.
+    if (existing && !existing.analysis?.error && (existing.analysis || existing.text)) {
+      devlog("lecture", `${key}: Canvas ${err ? "unreachable" : "has it locked"}, using the copy read before`);
+      return existing;
+    }
+    if (existing?.file?.id) {
+      try {
+        const analysis = await readFileRemote({ ...existing.file, url: null });
+        const doc = { ...existing, analysis, visual: !!analysis.visual };
+        await lib.putDoc(doc);
+        devlog("lecture", `${key}: Canvas ${err ? "unreachable" : "has it locked"}, read the Drive copy`);
+        return doc;
+      } catch { /* no copy anywhere */ }
+    }
+    if (err) throw err;
+    throw new Error(`Canvas has "${l.title}" locked right now, so CampusPilot can't read it yet.`);
+  }
   const file = fileMeta(f);
   const version = `${f.modified_at || f.updated_at || ""}|${f.size}`;
   if (existing?.version === version && !existing.analysis?.error) return { ...existing, file };
@@ -963,7 +1022,8 @@ const actions = {
 
   // Re-check Gradescope right now (for plans), so turned-in work isn't planned again.
   async CONN_SCAN({ force = false } = {}) { await scanConnections({ force }); return (await settings()).connFound || null; },
-  async GS_RECHECK({ force = true, linkFromCanvas = false } = {}) { await checkTurnedIn({ force, linkFromCanvas }).catch(() => {}); const { snapshot, gsLastCheck } = await chrome.storage.local.get(["snapshot", "gsLastCheck"]); return Object.assign(snapshot || {}, { gsLastCheck }); },
+  async GS_RECHECK({ force = true, linkFromCanvas = false } = {}) {
+    devlog("gradescope", "sync pressed", { linkFromCanvas }); await checkTurnedIn({ force, linkFromCanvas }).catch(() => {}); const { snapshot, gsLastCheck } = await chrome.storage.local.get(["snapshot", "gsLastCheck"]); return Object.assign(snapshot || {}, { gsLastCheck }); },
 
   // ---------- search across everything ----------
   async SEARCH({ q, courseId = null, limit = 40, fresh = false }) {
@@ -988,6 +1048,7 @@ const actions = {
   },
 
   async SYNC() {
+    chrome.storage.local.remove("lectureChecked").catch(() => {}); // a refresh also re-checks lecture lists when they're next shown
     const c = await client();
     const snapshot = await c.snapshot({ onlyFavorites: (await settings()).onlyFavorites !== false });
     const { gsSubmitted = {}, snapshot: prev } = await chrome.storage.local.get(["gsSubmitted", "snapshot"]);
@@ -1088,6 +1149,8 @@ const actions = {
   async FILE_SAVE({ file }) {
     await ensureOffscreen();
     const save = (f) => chrome.runtime.sendMessage({ target: "offscreen", type: "SAVE_FILE", payload: { url: f.url, name: f.name, mime: f.type, id: f.id } });
+    // the copy in Google Drive first (no Canvas file storage needed), then Canvas
+    if (!(await filecache.hasFile(file).catch(() => false)) && await gsync.restoreFile(file).catch(() => null)) return { saved: true, fromDrive: true };
     let r = await save(file);
     // The saved download link may have expired: ask Canvas for a fresh one and try again.
     if (!r?.ok && file.id) {
@@ -1697,11 +1760,27 @@ const actions = {
   },
 
   // ---------- Gradescope (the student's own work, through their Gradescope login) ----------
+  // Gradescope is only read when the student asks (Sync Gradescope): reading it opens a Gradescope tab in the
+  // background, so it never happens by itself. Without refresh this answers from the last sync.
   async GS_COURSE({ courseId, refresh = false }) {
     const { uses, canvasLink } = await gradescopeIn(courseId);
     if (!(await gs.hasGsPermission())) return { uses, canvasLink, state: "permission" };
-    let st = refresh ? null : (await chrome.storage.session.get("gsStatus")).gsStatus;
-    if (!st || Date.now() - st.at > 10 * 60e3) {
+    if (!refresh) {
+      const { gsCourseCache = {} } = await chrome.storage.local.get("gsCourseCache");
+      return gsCourseCache[courseId] ? { ...gsCourseCache[courseId], uses, canvasLink } : { uses, canvasLink, state: "unsynced" };
+    }
+    const out = await actions.GS_COURSE_READ({ courseId, uses, canvasLink });
+    if (out.state === "ok") {
+      const { gsCourseCache = {} } = await chrome.storage.local.get("gsCourseCache");
+      await chrome.storage.local.set({ gsCourseCache: { ...gsCourseCache, [courseId]: { ...out, at: Date.now() } } });
+    }
+    devlog("gradescope", `course ${courseId} synced`, { state: out.state, assignments: out.assignments?.length ?? null });
+    return { ...out, at: Date.now() };
+  },
+  async GS_COURSE_READ({ courseId, uses, canvasLink }) {
+    // the course list read in the last minute is reused (syncing several courses in a row reads it once)
+    let st = (await chrome.storage.session.get("gsStatus")).gsStatus;
+    if (!st || Date.now() - st.at > 60e3) {
       st = { ...(await gs.status()), at: Date.now() };
       if (st.state === "ok" && st.courses?.length) await chrome.storage.session.set({ gsStatus: st }); // never remember an empty list
     }
@@ -1881,13 +1960,46 @@ const actions = {
   async CURATE_DROP({ key }) { await curator.dropLecture(key); return true; },
   async CURATE_REFRESH({ force = true } = {}) { curator.forgetLectures(); await curator.refresh({ force }); return true; },
   async CURATE_SUMMARY() { return curator.summary(); },
+  // Developer log (Settings › Advanced): the whole thing as text, or cleared
+  async DEV_LOG() {
+    // plus each lecture's checklist and how many questions it has, so a thin or odd lecture can be traced back
+    const { checklists = {} } = await chrome.storage.local.get("checklists");
+    const qs = await allQuestions().catch(() => []);
+    const count = {};
+    for (const q of qs) if (q.lectureKey) { const c = (count[q.lectureKey] ||= {}); c[q.type] = (c[q.type] || 0) + 1; }
+    const lines = [];
+    for (const [key, r] of Object.entries(checklists).sort((a, b) => (b[1].at || 0) - (a[1].at || 0))) {
+      lines.push(`${"-".repeat(60)}\n${key} "${r.lecture?.title || ""}" | ready: ${r.ready ?? "(older)"} | pages ${r.pageCount || "?"} | questions ${JSON.stringify(count[key] || {})}`);
+      lines.push(`rounds: ${(r.parts || []).map((p) => `${p.n}: ${p.items.join(",")}`).join(" | ")}`);
+      lines.push(`made: ${JSON.stringify(r.generated || {})} | coverage: ${JSON.stringify(r.coverage || {})}`);
+      for (const sec of r.cl?.sections || []) {
+        lines.push(`## ${sec.title}`);
+        for (const it of sec.items || []) {
+          lines.push(`  ${it.id} [${it.kind || ""}] p${(it.slides || []).join(",")}: ${it.text}`);
+          for (const ru of it.rules || []) lines.push(`      ${ru.id}${ru.key ? " KEY" : ""}${ru.bad ? ` REJECTED (${ru.bad})` : ""}: ${ru.text}  || Q: ${ru.cue || ""}`);
+        }
+      }
+    }
+    return `${await logText()}\n${"=".repeat(60)}\nCHECKLISTS (${Object.keys(checklists).length})\n${lines.join("\n")}\n`;
+  },
+  async DEV_LOG_CLEAR() { await clearLog(); return true; },
   // Study plan: assignments whose time isn't estimated yet (or whose due date changed) are sized in the background.
   async PLAN_SIZES({ refs = [] }) { return curator.sizeAssignments(refs); },
 
-  async LECTURES({ courseId }) {
-    const c = await client();
-    const list = await expandLinkPages(c, courseId, await c.lectures(courseId));
-    await fillFileTypes(c, list);
+  // Each course's list is saved (here and in the student's Drive app folder), so the tab shows it at once and works
+  // when Canvas is slow or logged out. A saved list older than a few minutes is refreshed in the background, and the
+  // panel hears LECTURES_CHANGED if anything moved. Only a course never listed before waits for Canvas.
+  async LECTURES({ courseId, fresh = false }) {
+    const { lectureLists = {}, lectureChecked = {} } = await chrome.storage.local.get(["lectureLists", "lectureChecked"]);
+    const saved = lectureLists[courseId];
+    let list;
+    if (saved?.list && !fresh) {
+      list = saved.list;
+      devlog("lectures", `course ${courseId}: showing saved list (${list.length})`, { ageMin: Math.round((Date.now() - (lectureChecked[courseId] || 0)) / 60e3) });
+      if (Date.now() - (lectureChecked[courseId] || 0) > LECTURES_FRESH) refreshLectures(courseId).catch(() => {});
+    } else {
+      try { list = await refreshLectures(courseId); } catch (e) { if (!saved?.list) throw e; list = saved.list; }
+    }
     const { seenLectures = [] } = await chrome.storage.local.get("seenLectures");
     const docs = Object.fromEntries((await lib.docsForCourse(courseId).catch(() => [])).map((d) => [d.key, d]));
     return [...list, ...(await hubLectures(courseId)), ...(await uploadLectures(courseId))].map((l) => {
@@ -2181,6 +2293,43 @@ chrome.runtime.onInstalled.addListener(async () => {
 // in the page's module, so questions point to the real file and slide. Lecture files that only sit in Files (no
 // module) are listed too. A file reached two ways counts once. Pages are read once per change (cached by version).
 const LINKED_LECTURE = /\b(lecture|lec\.?\s*\d|class\s*\d|slides?|notes|week\s*\d|session\s*\d|chapter|ch\.?\s*\d|unit\s*\d|topic)\b/i;
+// ---------- lecture lists ----------
+const LECTURES_FRESH = 10 * 60e3;
+const listing = new Map(); // courseId → the Canvas read in progress, shared by everyone who asks meanwhile
+/** Reads a course's lecture list from Canvas and saves it. Only one read per course at a time. */
+function refreshLectures(courseId) {
+  if (listing.has(courseId)) return listing.get(courseId);
+  const t0 = Date.now();
+  devlog("lectures", `checking course ${courseId} on Canvas`);
+  const run = (async () => {
+    const c = await client();
+    const raw = await c.lectures(courseId);
+    // Logged out of Canvas looks like a course with nothing in it (Canvas answers 401 and that area reads as empty):
+    // check, so a good saved list is never replaced by an empty one. c.self() throws "Not signed in to Canvas…".
+    if (!raw.length) await c.self();
+    const list = await expandLinkPages(c, courseId, raw);
+    await fillFileTypes(c, list).catch(() => {});
+    const { lectureLists = {}, lectureChecked = {} } = await chrome.storage.local.get(["lectureLists", "lectureChecked"]);
+    const before = lectureLists[courseId]?.list;
+    const same = before && JSON.stringify(before) === JSON.stringify(list);
+    const patch = { lectureChecked: { ...lectureChecked, [courseId]: Date.now() } };
+    // only a real change is written to the synced list (so a check that finds nothing new doesn't start a sync)
+    if (!same) patch.lectureLists = { ...lectureLists, [courseId]: { at: Date.now(), list } };
+    await chrome.storage.local.set(patch);
+    if (before && !same) chrome.runtime.sendMessage({ type: "LECTURES_CHANGED", courseId }).catch(() => {});
+    devlog("lectures", `course ${courseId}: ${list.length} items`, { ms: Date.now() - t0, changed: !same, modules: raw.length });
+    return list;
+  })().catch((e) => { devlog("lectures", `course ${courseId} failed`, { ms: Date.now() - t0, error: e.message }); throw e; }).finally(() => listing.delete(courseId));
+  listing.set(courseId, run);
+  return run;
+}
+/** Runs fn over items, a few at a time, keeping their order. */
+async function mapLimit(items, n, fn) {
+  const out = new Array(items.length); let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); } }));
+  return out;
+}
+
 async function expandLinkPages(c, courseId, list) {
   const { pageLinks = {} } = await chrome.storage.local.get("pageLinks"); // { "course:page": { v, links: [file info], rest } }
   const pages = await c.pagesList(courseId).catch(() => []);
@@ -2195,6 +2344,27 @@ async function expandLinkPages(c, courseId, list) {
     url: `${base}/courses/${courseId}/files/${f.id}`, doc_key: `${courseId}:F:${f.id}`, date: f.created_at || null, order,
     is_lecture: LINKED_LECTURE.test(title || f.display_name || "") || LINKED_LECTURE.test(module || ""), via,
   });
+  // pages not read yet (or changed since): read a few at a time, each page's linked files a few at a time too
+  const toRead = list.filter((l) => l.type === "Page" && l.page_url && pageLinks[`${courseId}:${l.page_url}`]?.v !== (version[l.page_url] || ""));
+  await mapLimit([...new Map(toRead.map((l) => [l.page_url, l])).values()], 4, async (l) => {
+    const p = await c.page(courseId, l.page_url).catch(() => null);
+    if (!p) return; // not readable right now: tried again next time
+    const body = p.body || "";
+    // links to files (not pictures shown in the page), with their link text
+    const links = [];
+    for (const m of body.matchAll(/<a\b[^>]*href="[^"]*\/files\/(\d+)[^"]*"[^>]*>([\s\S]*?)<\/a>/gi)) {
+      const id = Number(m[1]);
+      if (!links.some((x) => x.id === id)) links.push({ id, text: stripHtml(m[2]).trim().slice(0, 140) });
+    }
+    const all = stripHtml(body).replace(/\s+/g, " ").trim();
+    const linkText = links.reduce((a, x) => a + x.text.length, 0);
+    const metas = (await mapLimit(links.slice(0, 40), 4, async (x) => {
+      const f = await c.file(x.id).catch(() => null);
+      return f ? { id: f.id, display_name: f.display_name, "content-type": f["content-type"], created_at: f.created_at, locked_for_user: !!f.locked_for_user, text: x.text } : null;
+    })).filter(Boolean);
+    pageLinks[`${courseId}:${l.page_url}`] = { v: version[l.page_url] || "", links: metas, rest: Math.max(0, all.length - linkText) };
+    changed = true;
+  });
   for (const l of list) {
     if (l.type === "File") {
       if (seenFile.has(Number(l.file_id))) continue; // the same file in two modules: once
@@ -2202,27 +2372,8 @@ async function expandLinkPages(c, courseId, list) {
       out.push(l); continue;
     }
     if (l.type !== "Page") { out.push(l); continue; }
-    const ck = `${courseId}:${l.page_url}`, v = version[l.page_url] || "";
-    let info = pageLinks[ck];
-    if (!info || info.v !== v) {
-      const p = await c.page(courseId, l.page_url).catch(() => null);
-      const body = p?.body || "";
-      // links to files (not pictures shown in the page), with their link text
-      const links = [];
-      for (const m of body.matchAll(/<a\b[^>]*href="[^"]*\/files\/(\d+)[^"]*"[^>]*>([\s\S]*?)<\/a>/gi)) {
-        const id = Number(m[1]);
-        if (!links.some((x) => x.id === id)) links.push({ id, text: stripHtml(m[2]).trim().slice(0, 140) });
-      }
-      const all = stripHtml(body).replace(/\s+/g, " ").trim();
-      const linkText = links.reduce((a, x) => a + x.text.length, 0);
-      const metas = [];
-      for (const x of links.slice(0, 40)) {
-        const f = await c.file(x.id).catch(() => null);
-        if (f) metas.push({ id: f.id, display_name: f.display_name, "content-type": f["content-type"], created_at: f.created_at, locked_for_user: !!f.locked_for_user, text: x.text });
-      }
-      info = { v, links: metas, rest: Math.max(0, all.length - linkText) };
-      pageLinks[ck] = info; changed = true;
-    }
+    const info = pageLinks[`${courseId}:${l.page_url}`];
+    if (!info) { out.push(l); continue; }
     // mostly links: a page whose own text is short next to what it links to
     const hub = info.links.length >= 2 ? info.rest < 600 || info.rest < info.links.length * 150 : info.links.length === 1 && info.rest < 250;
     if (!hub) { out.push(l); continue; }
@@ -2381,7 +2532,7 @@ chrome.storage.local.onChanged.addListener((ch) => {
     gs.applyTurnedIn(snapshot, gsSubmitted); gs.applyMarked(snapshot, (await settings()).doneItems);
     await chrome.storage.local.set({ snapshot }); await updateBadge(snapshot);
   }).catch(() => {});
-  if (!["settings", "ledger", "gl", "examEdits", "lectureTopics", "studyLog", "checklists", "itemStats", "week", ...gsync.PLAN_KEYS, ...gsync.FOUND_KEYS].some((k) => k in ch)) return;
+  if (!["settings", "ledger", "gl", "examEdits", "lectureTopics", "studyLog", "checklists", "itemStats", "week", ...gsync.PLAN_KEYS, ...gsync.FOUND_KEYS, ...gsync.MORE_KEYS].some((k) => k in ch)) return;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => gsync.syncNow().catch(() => {}), 20e3);
 });
@@ -2465,7 +2616,10 @@ setTimeout(() => curator.refresh().catch(() => {}), 4000);
 // A key set up (or back after being fixed): start right away.
 chrome.storage.onChanged.addListener((ch, area) => {
   if (area !== "local") return;
-  if (ch.aiKey && ch.aiKey.newValue?.key && ch.aiKey.newValue.key !== ch.aiKey.oldValue?.key) curator.refresh({ force: true }).catch(() => {});
+  if (ch.aiKey && ch.aiKey.newValue?.key && ch.aiKey.newValue.key !== ch.aiKey.oldValue?.key) curator.unblock().then(() => curator.refresh({ force: true })).catch(() => {});
+  // Terms accepted, practice turned back on: start without waiting for the next check
+  const flipped = (k) => (ch.settings?.newValue?.[k] ?? null) !== (ch.settings?.oldValue?.[k] ?? null);
+  if (ch.settings && (flipped("termsAccepted") || flipped("curatePaused") || flipped("aiProvider"))) { devlog("curator", "setup changed", { termsAccepted: !!ch.settings.newValue?.termsAccepted, paused: !!ch.settings.newValue?.curatePaused, provider: ch.settings.newValue?.aiProvider || null }); curator.refresh({ force: true }).catch(() => {}); }
   // the student moved something into or out of Lectures: the list follows their choice
   const moved = (k) => JSON.stringify(ch.settings?.newValue?.[k] || {}) !== JSON.stringify(ch.settings?.oldValue?.[k] || {});
   if (ch.settings && (moved("lectureKindOverride") || moved("lectureTierOverride") || moved("moduleKindOverride") || moved("hiddenCourses"))) curator.refresh({ force: true }).catch(() => {});
@@ -2487,14 +2641,18 @@ chrome.runtime.onInstalled.addListener(async (d) => {
     for (const k of ["aiName", "aiUrl", "aiClipboard", "aiAutofill", "localAi", "autoSets", "autoChecklist"]) delete st[k];
     await chrome.storage.local.set({ settings: st });
     await chrome.storage.local.remove(["aiQueue", "aiQueueRun", "aiQueueChecked", "autoPausedOn", "planChat"]); // aiQueueSkip stays: lectures the student took off the list aren't curated
+    // early 7.0 builds could mark a whole kind of request "used up for today" after a per-minute limit: clear it
+    await chrome.storage.local.remove(["curateWait", "curateBlocked"]);
   }
   await chrome.storage.local.remove("updateReady");
 });
 
+chrome.runtime.onSuspend?.addListener(() => devlog("background", "Chrome is stopping the background (idle or closing)"));
 chrome.alarms.onAlarm.addListener(async (a) => {
+  devlog("background", `alarm ${a.name}`);
   if (a.name === "gsync") { gsync.syncNow().catch(() => {}); return; }
   if (a.name === "gscheck") {
-    checkTurnedIn().catch(() => {});
+    // (Gradescope itself is only read when the student presses Sync Gradescope: reading it opens a tab)
     // Every few hours: keep copies of lecture files read before copies were kept (a few at a time).
     const { filesBackupAt = 0 } = await chrome.storage.local.get("filesBackupAt");
     if (Date.now() - filesBackupAt > 4 * 3600e3) { await chrome.storage.local.set({ filesBackupAt: Date.now() }); actions.FILES_BACKUP({ max: 25 }).catch(() => {}); }
@@ -2523,7 +2681,6 @@ chrome.alarms.onAlarm.addListener(async (a) => {
   if (!s.canvasUrl) return;
   await actions.SYNC().catch(() => {});
   await scanConnections().catch(() => {});
-  await checkTurnedIn().catch(() => {});
   // Exam dates: refresh any course not checked for 3 days (one per run, so it stays light)
   {
     const { exams = {}, snapshot } = await chrome.storage.local.get(["exams", "snapshot"]);

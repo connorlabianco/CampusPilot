@@ -1,7 +1,7 @@
 // Requests the student starts (a practice exam, a study plan, grade weights, a question about a lecture): they run
 // right here with the student's own key (sidepanel/direct.js) and the result is added by itself. Lecture practice is
 // curated in the background instead (lib/curator.js).
-import { h, $, send, toast, state, ai, views, rerender, plural, act } from "./core.js";
+import { h, $, send, toast, state, ai, views, rerender, plural, act, smoothBar } from "./core.js";
 import { parseQuizReply, findReplyBlock, parseWeightsReply } from "../lib/ai.js";
 import { ledgerFromCanvas } from "../lib/grades.js";
 import { toRecords, addQuestions, addQuiz } from "../lib/quiz.js";
@@ -153,8 +153,9 @@ function paintWatch() {
   const bar = box.querySelector(".loadbar");
   bar.classList.toggle("indeterminate", t.pct == null);
   bar.classList.toggle("cut", !!t.cut);
-  bar.firstChild.style.width = t.pct == null ? "" : `${t.pct}%`;
-  bar.setAttribute("aria-valuenow", t.pct == null ? "" : String(Math.round(t.pct)));
+  // smooth: glides to each reading and keeps moving between them (core.js › smoothBar)
+  if (t.pct == null) { bar.firstChild.__sb?.stop(); bar.firstChild.__sb = null; bar.firstChild.style.width = ""; }
+  else (bar.firstChild.__sb ||= smoothBar(bar.firstChild, { start: t.pct / 100 })).set(t.pct / 100);
 }
 
 views.banner = () => {
@@ -167,7 +168,7 @@ views.banner = () => {
       h("div", { class: "wait-row" },
         h("div", { id: "wait-progress", class: "grow", role: "status", "aria-live": "polite" },
           h("b", { class: "wait-label" }, t.label),
-          h("div", { class: `loadbar${t.pct == null ? " indeterminate" : ""}${t.cut ? " cut" : ""}`, role: "progressbar", "aria-label": "Progress" }, h("span", { style: t.pct == null ? "" : `width:${t.pct}%` }))),
+          h("div", { class: `loadbar${t.pct == null ? " indeterminate" : ""}${t.cut ? " cut" : ""}`, role: "progressbar", "aria-label": "Progress" }, (() => { const sp = h("span", { style: t.pct == null ? "" : `width:${t.pct}%` }); if (t.pct != null) (sp.__sb = smoothBar(sp, { start: t.pct / 100 })).set(t.pct / 100); return sp; })())),
         t.cut ? act("Try again", () => rerunPending({ importReply }), { cls: "btn small", busyLabel: "Starting…" }) : null,
         h("button", { class: "x-btn", title: "Cancel", "aria-label": "Cancel", onclick: () => cancelPending() }, icon("close", 16)))));
     requestAnimationFrame(measureDock);

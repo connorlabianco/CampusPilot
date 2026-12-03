@@ -8,6 +8,7 @@ body.review main { display: block !important; width: 100%; box-sizing: border-bo
 .rv-sec > h2 { font-size: 1.02em; margin: 0 0 8px; padding-bottom: 5px; border-bottom: 2px solid var(--line); display: flex; align-items: baseline; gap: 8px; }
 .rv-sec > h2 small { font-weight: 600; color: var(--muted); font-size: .8em; }
 .rv-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.rv-item, .rv-terms div, .rv-rules li { min-width: 0; }
 .rv-item { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; break-inside: avoid; }
 .rv-item > b { display: block; line-height: 1.35; }
 .rv-item .rv-meta { display: flex; gap: 8px; align-items: center; margin-top: 4px; font-size: .8em; color: var(--muted); }

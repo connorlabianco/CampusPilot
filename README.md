@@ -24,7 +24,7 @@ Six areas, all in Chrome's side panel next to Canvas:
 
 Practice is written by Google's Gemini with a free key in the student's own Google account (set up from Google's key page in one click, or by Google sign-in as a fallback); Settings › Advanced takes a key from another service instead. No CampusPilot account and no server: data stays in the browser, plus optional sync (which also backs up lecture files) to a private app folder in the student's own Google Drive. See the [privacy policy](docs/privacy.html).
 
-Before packaging, run `node tools/test-math.mjs` (math rendering and worked-step regression tests).
+Before packaging, run `node tools/test-math.mjs` and `node tools/test-questions.mjs` (math rendering and question-check regression tests).
 
 ## Install
 

@@ -133,6 +133,10 @@ a.name, .lec a.name { color: var(--ink); font-weight: 700; text-decoration: none
 .progress.indeterminate .fill { width: 35%; animation: indet 1.1s ease-in-out infinite; }
 @keyframes indet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
 .progress .label { font-size: .82em; color: var(--muted); margin-top: 4px; }
+.curbar .cb-top { display: flex; justify-content: space-between; gap: 10px; font-size: .88em; margin-bottom: 5px; }
+.curbar .cb-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.curbar .cb-pct { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+.curbar .fill { transition: none; }
 .toast { visibility: hidden; position: fixed; left: 12px; right: 12px; bottom: 12px; background: var(--ink); color: var(--bg); padding: 12px 14px; border-radius: 12px; font-weight: 700;
   transform: translateY(150%); transition: transform .2s; z-index: 20; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
 .toast.show { transform: none; visibility: visible; }
@@ -434,7 +438,16 @@ details.card.videos > summary small { color: var(--muted); font-weight: 700; }
   font: 500 .86em/1.45 ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace; white-space: pre; tab-size: 4; }
 .rich pre.code code { background: none; padding: 0; font: inherit; }
 .rich code { font: 500 .9em ui-monospace, Consolas, monospace; background: var(--soft); padding: 1px 5px; border-radius: 5px; }
-.rich .math.display { display: block; margin: 8px 0; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
+.rich .math.display { display: block; margin: 8px 0; overflow-x: auto; overflow-y: hidden; padding: 2px 0; text-align: center; max-width: 100%; }
+/* Long math wraps at its = and + signs to fit its box; a piece that can't break (a very wide fraction) scrolls inside
+   its own box instead of running into the next one. Flex and grid boxes holding text may shrink below its width. */
+.rich { overflow-wrap: anywhere; max-width: 100%; }
+.rich .math .katex { white-space: normal; }
+.rich:has(.math) { line-height: 1.75; } /* tall fractions in a sentence don't touch the line above */
+.rich .math.display .katex { line-height: 1.6; }
+.rich .math .base { max-width: 100%; }
+.rn-opt > *, .rn-q, .rn-body, .rn-card-front, .rn-card-back, .sheet-in, .card { min-width: 0; }
+.rn-opt > span:not(.key) { flex: 1 1 auto; min-width: 0; }
 .rich .katex { font-size: 1.08em; }
 .rn-opt .rich pre.code { margin: 4px 0; }
 
@@ -1373,12 +1386,15 @@ html.contrast .exam-day-card { background: var(--lock); }
 .hello-block .hello { margin: 0; }
 .hello-line { color: var(--muted); font-size: .95em; }
 .study-now-card { display: grid; gap: 10px; }
-.study-now-btn { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 14px; border: 0; border-radius: 14px; background: var(--accent); color: var(--accent-ink); font: inherit; cursor: pointer; }
+.study-now-btn { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line)); border-radius: 14px; background: color-mix(in srgb, var(--accent) 6%, var(--card)); color: var(--ink); font: inherit; cursor: pointer; transition: background .15s, border-color .15s; }
+.study-now-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 11%, var(--card)); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
 .study-now-btn b { display: block; font-size: 1.08em; }
-.study-now-btn small { display: block; opacity: .9; }
-.study-now-btn .ico-wrap { background: rgba(255,255,255,.18); color: inherit; }
-.study-now-btn:disabled { opacity: .55; cursor: default; }
-.study-now-btn .soft-pill { background: rgba(255,255,255,.2); color: inherit; white-space: nowrap; }
+.study-now-btn small { display: block; color: var(--muted); }
+.study-now-btn .ico-wrap { display: grid; place-items: center; background: var(--accent); color: var(--accent-ink); border-radius: 50%; width: 38px; height: 38px; flex: none; }
+.study-now-btn::after { content: "›"; font-size: 1.5em; line-height: 1; color: var(--muted); margin-left: 2px; }
+.study-now-btn:disabled { opacity: .6; cursor: default; }
+.study-now-btn:disabled .ico-wrap { background: color-mix(in srgb, var(--accent) 35%, var(--card)); }
+.study-now-btn .soft-pill { background: var(--accent-2); color: var(--accent); white-space: nowrap; font-weight: 600; display: inline-block; margin-top: 6px; }
 .plan-setup { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 10px 12px; border: 1.5px dashed var(--line); border-radius: 12px; background: transparent; color: var(--ink); font: inherit; cursor: pointer; }
 .plan-setup b { display: block; } .plan-setup small { color: var(--muted); }
 .plan-setup:hover { border-color: var(--accent); }
@@ -1428,3 +1444,5 @@ html.contrast .exam-day-card { background: var(--lock); }
 .feat-sum { display: grid; gap: 10px; }
 .feat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .feat-chip { display: flex; align-items: center; gap: 6px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 10px; font-size: .86em; background: var(--card); }
+.gs-sync { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); font-size: .9em; }
+.access-card { border-color: var(--accent); }

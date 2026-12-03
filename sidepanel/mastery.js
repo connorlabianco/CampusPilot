@@ -1,14 +1,15 @@
 // Lecture mastery: checklist → parts in lecture order → assessments. The AI writes everything once;
 // CampusPilot checks coverage, runs practice offline and tracks mastery per item.
 import { STUDY_TYPES } from "../lib/lecturekind.js";
-import { h, $, send, state, toast, plural, courseName, rerender, ai } from "./core.js";
+import { h, $, send, state, toast, plural, courseName, rerender, ai, saveSettings, smoothBar } from "./core.js";
+import { log as devlog } from "../lib/devlog.js";
 import { handToAI, MAX_ATTACH_BYTES } from "./aiflow.js";
 import { startSession } from "./runner.js";
 import { icon } from "../lib/icons.js";
 import { rich } from "../lib/rich.js";
 import { instantiate, fill } from "../lib/formula.js";
 import { pieceRanges, checklistPrompt, checklistFixPrompt, parseChecklist, mergeChecklist, checkCoverage, makeParts, allItems, allRules, condense, partMinutes, partPlace, itemLevel, lectureMastery, partPrompt, assessmentPrompt, LEVEL_LABEL, PART_MIN, recordItems, termsPrompt } from "../lib/checklist.js";
-import { QUESTION_FORMAT, parseQuestions, normalize, toRecordsV2, partSession, poolAssessment, onePerItem, pickVersions, roundMinutes } from "../lib/qtypes.js";
+import { QUESTION_FORMAT, parseQuestions, normalize, toRecordsV2, recipeProblem, partSession, poolAssessment, onePerItem, pickVersions, roundMinutes } from "../lib/qtypes.js";
 import { allQuestions, addQuestions, putQuestions } from "../lib/quiz.js";
 import { safeFile } from "./core.js";
 
@@ -288,21 +289,8 @@ export async function importV2(text, meta) {
 // must work for many random numbers), then sent with one worked example. Questions the student grades themselves
 // (explain) aren't sent.
 const CHECKABLE = new Set(["mcq", "multi", "tf", "match", "order", "error", "numeric", "steps", "work"]);
-/** Does a fresh-numbers question hold up? Every {placeholder} has a number, and the formula works every time. */
-export function recipeSane(q) {
-  if (!q.recipe) return true;
-  const vars = q.recipe.vars || {};
-  const used = [...String(q.prompt || "").matchAll(/\{(\w+)\}/g)].map((m) => m[1]);
-  if (used.some((v) => !(v in vars))) return false;
-  if (!q.recipe.formula) return true;
-  const seen = new Set();
-  for (let i = 0; i < 8; i++) {
-    const r = instantiate(q.recipe);
-    if (!r || !Number.isFinite(r.answer) || Math.abs(r.answer) > 1e12) return false;
-    seen.add(r.answer);
-  }
-  return Object.keys(vars).length === 0 || seen.size > 1 || Object.values(vars).every((s) => Array.isArray(s) && s.length === 1);
-}
+/** Does a fresh-numbers question hold up? (lib/qtypes.js › recipeProblem) */
+export const recipeSane = (q) => !recipeProblem(q);
 async function slideText(meta) {
   try {
     const { getDoc } = await import("../lib/library.js");
@@ -472,34 +460,74 @@ export function curatingView(scope, { onReady = null } = {}) {
   const fill = h("i", { style: "width:3%" });
   const line = h("b", {}, "Curating your practice…");
   const sub = h("small", { class: "muted" });
-  const el = h("div", { class: "curating", role: "status", "aria-live": "polite" }, line, h("div", { class: "cur-bar", role: "progressbar", "aria-label": "Curating your practice" }, fill), sub);
+  const fix = h("div", { class: "cur-fix" });
+  const bar = h("div", { class: "cur-bar", role: "progressbar", "aria-label": "Curating your practice" }, fill);
+  const el = h("div", { class: "curating", role: "status", "aria-live": "polite" }, line, bar, sub, fix);
+  const moving = smoothBar(fill, { start: 0.02, remember: key });
+  const front = () => send("CURATE_FRONT", { courseId: scope.courseId, lecture: scope.lectures[0] }).then(answer).catch((e) => devlog("curating", "couldn't reach the background", { error: e.message }));
+  let stopped = false; // a blocker is on screen: the bar stays hidden until it's fixed
+  // Something only the student can fix: say what, with the one button that fixes it (never an endless bar).
+  const stop = (text, label, run) => {
+    if (stopped && line.textContent === text) return;
+    stopped = true; bar.hidden = true; line.textContent = text; sub.textContent = "";
+    fix.replaceChildren(label ? h("button", { class: "btn small", onclick: async () => { await run(); } }, label) : "");
+    devlog("curating", `${key}: stopped`, { text });
+  };
+  const resume = () => { stopped = false; bar.hidden = false; line.textContent = "Curating your practice…"; fix.replaceChildren(); front(); };
+  const setup = async () => (await import("./aisetup.js")).openAiSetup();
+  function answer(r) {
+    devlog("curating", `${key}: background answered`, r);
+    if (!r) return;
+    if (r.ready) { moving.finish(); setTimeout(() => onReady?.(), 450); return; }
+    if (r.off === "terms") return stop("Accept the Terms of Use to start curating.", "Read and accept", async () => {
+      const { termsOfUse } = await import("./terms.js");
+      const dlg = h("dialog", { class: "sheet ai-pick ai-setup", "aria-label": "Terms of Use" }); document.body.append(dlg);
+      dlg.addEventListener("close", () => dlg.remove());
+      dlg.replaceChildren(termsOfUse({ onAccept: async () => { await saveSettings({ termsAccepted: Date.now() }); dlg.close(); resume(); }, onClose: () => dlg.close() }));
+      dlg.showModal();
+    });
+    if (r.off === "paused") return stop("Curating is paused.", "Turn it back on", async () => { await saveSettings({ curatePaused: false }); resume(); });
+    if (r.off === "no key" || /^provider/.test(r.off || "")) return stop("Practice isn't turned on yet.", "Turn on practice", setup);
+    if (r.blocked || /^(key check failed|blocked)/.test(r.off || "")) return showBlocked(r.blocked || { why: r.off });
+    if (r.off) return stop(`Curating can't start: ${r.off}.`, "Try again", resume);
+  }
+  const showBlocked = (b) => stop(b.kind === "region" ? "Google doesn't offer this in your country yet." : "The connection to Google stopped working.", "Reconnect", setup);
   const paint = async (st) => {
-    const p = Math.max(0.03, Math.min(1, st?.p || 0));
-    fill.style.width = `${Math.round(p * 100)}%`;
-    el.querySelector(".cur-bar").setAttribute("aria-valuenow", String(Math.round(p * 100)));
+    if (stopped) return;
+    moving.set(Math.max(0.03, Math.min(1, st?.p || 0)));
     if (st?.stage === "failed") {
       line.textContent = "This lecture couldn't be curated.";
-      sub.replaceChildren(h("button", { class: "linkish", onclick: () => { line.textContent = "Curating your practice…"; sub.replaceChildren(); send("CURATE_FRONT", { courseId: scope.courseId, lecture: scope.lectures[0] }).catch(() => {}); } }, "Try again"));
+      const why = st.why && !/^Google said/.test(st.why) ? `${String(st.why).replace(/\.?$/, ".")} ` : "";
+      sub.replaceChildren(why, h("button", { class: "linkish", onclick: () => { line.textContent = "Curating your practice…"; sub.replaceChildren(); front(); } }, "Try again"));
       return;
     }
     // today's curating allowance is used up: say when it continues (rare: some is always kept for lectures you open)
     const { curateWait = {} } = await chrome.storage.local.get("curateWait");
     const { googleDay } = await import("../lib/gemini.js");
+    if (stopped) return; // a blocker went up while this was reading
     const waiting = curateWait.careful === googleDay() && (!st || st.stage === "queued");
-    sub.textContent = waiting ? `Today's curating is used up. This lecture is first in line when it resets at ${resetTime()}.` : "";
+    sub.textContent = waiting ? `Today's curating is used up. This lecture is first in line when it resets at ${resetTime()}.`
+      : st?.stage === "working" && st.step ? `${st.step}…`
+      : !st || st.stage === "queued" ? "Starting…" : "";
   };
-  chrome.storage.local.get("curateStatus").then(({ curateStatus = {} }) => paint(curateStatus[key]));
+  chrome.storage.local.get(["curateStatus", "curateBlocked"]).then(({ curateStatus = {}, curateBlocked }) => {
+    if (curateBlocked) return showBlocked(curateBlocked);
+    if (curateStatus[key]?.p && curateStatus[key].stage !== "failed") moving.jump(curateStatus[key].p); // never below the real progress
+    paint(curateStatus[key]);
+  });
   const on = (ch, area) => {
     if (area !== "local") return;
     if (!el.isConnected) { chrome.storage.onChanged.removeListener(on); return; }
+    if (ch.curateBlocked) { if (ch.curateBlocked.newValue) showBlocked(ch.curateBlocked.newValue); else if (stopped) resume(); }
     if (ch.curateStatus) {
       const st = ch.curateStatus.newValue?.[key];
       paint(st);
-      if (st?.stage === "ready") { chrome.storage.onChanged.removeListener(on); fill.style.width = "100%"; setTimeout(() => onReady?.(), 400); }
+      if (st?.stage === "ready") { chrome.storage.onChanged.removeListener(on); moving.finish(); setTimeout(() => onReady?.(), 550); }
     }
   };
   chrome.storage.onChanged.addListener(on);
-  send("CURATE_FRONT", { courseId: scope.courseId, lecture: scope.lectures[0] }).catch(() => {});
+  devlog("curating", `${key}: progress shown`, { title: scope.lectures[0].title });
+  front();
   return el;
 }
 /** When Google's free day resets (midnight Pacific), in the student's own time. */
@@ -606,7 +634,7 @@ export async function masterySection(scope, { tile, run }) {
         const lv = itemLevel(stats[it.id], rule);
         return h("li", { class: `lv-${lv === "review" ? "learning" : lv}` }, h("span", { class: "cl-dot", title: LEVEL_LABEL[lv] }),
           h("span", { class: "grow" }, rich(it.text),
-            it.rules?.length ? h("ul", { class: "cl-rules" }, it.rules.map((r) => h("li", { class: r.key ? "key" : "", title: r.key ? "A rule that often decides the answer: always tested" : "" }, rich(r.text)))) : null),
+            it.rules?.some((r) => !r.bad) ? h("ul", { class: "cl-rules" }, it.rules.filter((r) => !r.bad).map((r) => h("li", { class: r.key ? "key" : "", title: r.key ? "A rule that often decides the answer: always tested" : "" }, rich(r.text)))) : null),
           it.slides.length ? h("small", {}, `${rec.unit === "cell" ? "cell" : "slide"} ${it.slides.join(", ")}`) : null);
       }))))),
     more);

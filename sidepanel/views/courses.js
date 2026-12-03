@@ -1,6 +1,6 @@
 // Courses: one page per course with Overview · Lectures · Grades · Files.
 import { h, $, state, views, send, toast, act, ai, plural, relDue, shortDate, visibleSnapshot, openCourse, go, saveSettings, empty, tz, courseById, courseColor,
-  lecturesFor, askFileHostAccess, toggle, seg, fmtBytes, panelIsDark, rerender, downloadText, today, safeFile, DAY, speedControl, confirmSize, doneButton, sync, copyText, revealSoon } from "../core.js";
+  lecturesFor, askFileHostAccess, toggle, seg, fmtBytes, panelIsDark, rerender, downloadText, today, safeFile, DAY, speedControl, confirmSize, doneButton, sync, copyText, revealSoon, reloadIfStale } from "../core.js";
 import { handToAI } from "../aiflow.js";
 import { bank, openSheet, lectureScope, moduleScope, courseScope, scopeStats, attachOfferCard, inScope, quizRow } from "../sheet.js";
 import { openWork, exportPack, projectModuleMd, PROJECT_HOWTO, PROJECT_INSTRUCTIONS } from "../../lib/packs.js";
@@ -236,7 +236,8 @@ async function lectures(root, c) {
   root.append(addBox);
 
   let list;
-  try { list = await lecturesFor(c.id); } catch (e) { box.replaceChildren(empty("alert", e.message)); return; }
+  // (nothing saved for this course yet and Canvas didn't answer: just the reason, without the empty list toolbar)
+  try { list = await lecturesFor(c.id); } catch (e) { kindBox.closest(".lec-top")?.remove(); box.replaceChildren(empty("alert", e.message)); return; }
   if (state.course !== c.id) return;
   const qs = (await bank()).filter((q) => q.courseId === c.id);
   const quizzes = await allQuizzes(c.id).catch(() => []);
@@ -673,6 +674,17 @@ async function grades(root, c) {
     rec.source === "points" ? [h("b", {}, "No weights found"), note, noWeightsHelp(c, rec)] : null,
     rec.needsFileAccess ? h("div", { class: "note" }, "Your syllabus file couldn't be read yet. ",
       act("Allow and try again", async () => { if (!(await askFileHostAccess())) throw new Error("CampusPilot needs access to Canvas's file storage to read the syllabus."); await reload(); rerender(); }, { cls: "btn small", busyLabel: "Reading…" })) : null));
+  // The calculator must really open; if it doesn't (CampusPilot updated under an open panel, or the page failed),
+  // say so with a way to try again instead of Chrome's blank error page.
+  frame.addEventListener("load", () => {
+    let ok = false;
+    try { ok = !!frame.contentDocument?.getElementById("grade-ledger"); } catch { ok = false; }
+    if (ok || !frame.isConnected) return;
+    import("../../lib/devlog.js").then(({ log }) => log("grades", `calculator didn't open for course ${c.id}`, { url: String(frame.src).slice(0, 160), runtime: !!chrome.runtime?.id }));
+    if (reloadIfStale()) return;
+    frame.replaceWith(h("div", { class: "card" }, h("b", {}, "The What-If calculator didn't open."),
+      h("div", { class: "actions" }, h("button", { class: "btn small", onclick: () => rerender() }, "Try again"))));
+  }, { once: true });
   root.append(frame);
 }
 
@@ -952,6 +964,7 @@ async function learnFromGraded(c, items) {
     meta: { courseId: c.id, title: items.length === 1 ? `${items[0].name}: mistakes` : "Where I lost points", lectures: [] } });
 }
 
+const ago = (t) => { const m = Math.round((Date.now() - t) / 60e3); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
 async function gradescopeCard(c, { refresh = false } = {}) {
   state.gsCache ??= {};
   const allowed = await chrome.permissions.contains({ origins: GS_ORIGINS }).catch(() => false);
@@ -963,8 +976,16 @@ async function gradescopeCard(c, { refresh = false } = {}) {
   }
   if (!info.uses && info.state === "permission") return null;
   if (!info.uses && info.state === "ok" && !info.gsId) return null;
-  const again = () => { delete state.gsCache[c.id]; rerender(); };
+  // every button here reads Gradescope now (it's the student's own tap)
+  const again = async () => { state.gsCache[c.id] = await send("GS_COURSE", { courseId: c.id, refresh: true }).catch((e) => ({ state: "error", error: e.message })); rerender(); };
+  const syncBtn = (label = "Sync Gradescope", cls = "btn small") => act(label, again, { cls, ico: "refresh", busyLabel: "Syncing Gradescope…" });
   const box = h("div", { class: "card" }, h("h3", {}, "Gradescope"));
+  if (info.state === "unsynced" || info.state === "error") {
+    box.append(h("p", { class: "muted", style: "margin-top:0" }, info.state === "error" ? `Gradescope didn't answer: ${info.error}` : "This course uses Gradescope. Sync it to see your submissions and graded work here."),
+      h("div", { class: "actions" }, syncBtn()),
+      h("p", { class: "hint" }, "Syncing opens Gradescope in a background tab for a moment, with your own login. CampusPilot only reads; it never submits."));
+    return box;
+  }
   // The course's Canvas menu has a Gradescope link: following it signs in and names the exact Gradescope course.
   const viaCanvas = info.canvasLink && !info.gsId;
   if (viaCanvas) {
@@ -993,7 +1014,7 @@ async function gradescopeCard(c, { refresh = false } = {}) {
     box.append(h("p", { class: "muted", style: "margin-top:0" }, "Log in to Gradescope once in the tab that opens (choose School Credentials, then your school), then come back."),
       h("div", { class: "actions" },
         h("button", { class: "btn small", onclick: () => send("GS_LOGIN") }, "Log in to Gradescope"),
-        act("Check again", async () => { delete state.gsCache[c.id]; state.gsCache[c.id] = await send("GS_COURSE", { courseId: c.id, refresh: true }); rerender(); }, { cls: "btn small secondary", busyLabel: "Checking…" })));
+        syncBtn("Check again", "btn small secondary")));
     return box;
   }
   const map = state.settings.gradescopeMap || {};
@@ -1017,7 +1038,7 @@ async function gradescopeCard(c, { refresh = false } = {}) {
       : "Which Gradescope course is this?"),
       none ? null : picker(),
       h("div", { class: "actions" },
-        act("Check again", async () => { delete state.gsCache[c.id]; state.gsCache[c.id] = await send("GS_COURSE", { courseId: c.id, refresh: true }); rerender(); }, { cls: "btn small soft", busyLabel: "Checking…" }),
+        syncBtn("Check again", "btn small soft"),
         h("button", { class: "btn small soft", onclick: useLink }, "Paste the course address"),
         none ? h("button", { class: "linkish", onclick: async () => { await saveSettings({ gradescopeMap: { ...map, [c.id]: "none" } }); again(); } }, "This course doesn't use Gradescope") : null));
     return box;
@@ -1043,7 +1064,8 @@ async function gradescopeCard(c, { refresh = false } = {}) {
         const r = await send("GS_DOWNLOAD", { courseId: c.id });
         toast(`Saved ${r.zip} (${plural(r.added, "file")})${r.failed ? `. ${plural(r.failed, "item")} couldn't be added; see “_Not included.txt”.` : "."}`, { ms: 9000 });
       }, { ico: "download", busyLabel: "Zipping…" }),
-      act("Refresh", async () => { state.gsCache[c.id] = await send("GS_COURSE", { courseId: c.id, refresh: true }); rerender(); }, { cls: "btn small soft", busyLabel: "Checking…" })),
+      syncBtn("Sync Gradescope", "btn small soft")),
+    info.at ? h("p", { class: "hint" }, `Last synced ${ago(info.at)}.`) : "",
     h("p", { class: "hint" }, "Graded copies (with marks and comments) when they're ready, otherwise what you turned in. Assignments you haven't submitted are never opened."));
   return box;
 }
